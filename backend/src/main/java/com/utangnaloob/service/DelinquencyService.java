@@ -45,6 +45,9 @@ public class DelinquencyService {
     @Autowired
     private BrevoEmailService brevoEmailService;
 
+    @Autowired
+    private TwilioSmsService twilioSmsService;
+
     private int getGracePeriodDays() {
         return systemParameterRepository.findByParamKey("GRACE_PERIOD_DAYS")
                 .map(p -> {
@@ -57,32 +60,34 @@ public class DelinquencyService {
                 .orElse(3);
     }
 
-    private BigDecimal getDailyPenaltyRate() {
-        return systemParameterRepository.findByParamKey("DAILY_LATE_PENALTY_RATE")
+    private BigDecimal getDecimalParam(String key, BigDecimal fallback) {
+        return systemParameterRepository.findByParamKey(key)
                 .map(p -> {
                     try {
                         return new BigDecimal(p.getParamValue().trim());
                     } catch (Exception e) {
-                        return new BigDecimal("0.005");
+                        return fallback;
                     }
                 })
-                .orElse(new BigDecimal("0.005"));
+                .orElse(fallback);
     }
 
     /**
-     * FR-023/024/025/029: Daily scheduled cron (00:01:00 UTC+8) that evaluates unpaid installments
-     * past their due date + grace period, marks them OVERDUE, flags borrower & credit line DELINQUENT,
-     * applies late penalties, and dispatches urgent overdue email alerts.
+     * FR-023/024/025/029/030: Daily scheduled cron (00:01:00 UTC+8) that evaluates unpaid installments
+     * past their due date + grace period, marks them OVERDUE, flags parent loan, borrower & credit line DELINQUENT,
+     * applies late penalties (Appendix A floor + daily accrual), and dispatches urgent email & SMS alerts.
      */
     @Scheduled(cron = "0 1 0 * * *", zone = "Asia/Manila")
     @Transactional
     public Map<String, Object> evaluateOverdueAndPenalties() {
         int graceDays = getGracePeriodDays();
-        BigDecimal dailyRate = getDailyPenaltyRate();
+        BigDecimal dailyRate = getDecimalParam("DAILY_LATE_PENALTY_RATE", new BigDecimal("0.005"));
+        BigDecimal fixedLateFee = getDecimalParam("FIXED_LATE_FEE", new BigDecimal("150.00"));
+        BigDecimal latePenaltyRate = getDecimalParam("LATE_PENALTY_RATE", new BigDecimal("0.05"));
         LocalDate today = LocalDate.now();
 
         List<AmortizationSchedule> candidates = amortizationScheduleRepository
-                .findByStatusInAndDueDateBefore(Arrays.asList("PENDING", "OVERDUE"), today);
+                .findByStatusInAndDueDateBefore(Arrays.asList("UNPAID", "PENDING", "PARTIALLY_PAID", "OVERDUE"), today);
 
         int markedOverdueCount = 0;
         int penaltiesAppliedCount = 0;
@@ -94,10 +99,17 @@ public class DelinquencyService {
             }
 
             long penaltyDays = daysPastDue - graceDays;
-            BigDecimal computedPenalty = inst.getTotalDue()
+            BigDecimal alreadyPaid = inst.getAmountPaid() != null ? inst.getAmountPaid() : BigDecimal.ZERO;
+            BigDecimal unpaidPrincipal = inst.getPrincipalDue().subtract(alreadyPaid).max(BigDecimal.ZERO);
+
+            BigDecimal appendixFloor = fixedLateFee
+                    .max(unpaidPrincipal.multiply(latePenaltyRate))
+                    .setScale(2, RoundingMode.HALF_EVEN);
+            BigDecimal dailyAccrual = inst.getTotalDue()
                     .multiply(dailyRate)
                     .multiply(BigDecimal.valueOf(penaltyDays))
-                    .setScale(2, RoundingMode.HALF_UP);
+                    .setScale(2, RoundingMode.HALF_EVEN);
+            BigDecimal computedPenalty = appendixFloor.max(dailyAccrual);
 
             BigDecimal existingPenalty = inst.getPenaltyFee();
             boolean statusChanged = !"OVERDUE".equals(inst.getStatus());
@@ -108,6 +120,22 @@ public class DelinquencyService {
             if (statusChanged) {
                 inst.setStatus("OVERDUE");
                 markedOverdueCount++;
+
+                if (!"OVERDUE".equalsIgnoreCase(loan.getStatus()) && !"PAID".equalsIgnoreCase(loan.getStatus())) {
+                    String priorLoanStatus = loan.getStatus();
+                    loan.setStatus("OVERDUE");
+                    loanDisbursementRepository.save(loan);
+                    auditLogService.logChange(
+                            "LOAN_STATUS_CHANGED",
+                            "SYSTEM_SCHEDULER",
+                            borrower.getEmail(),
+                            "Loan #" + loan.getId() + " flagged OVERDUE due to past-due Installment #" + inst.getInstallmentNumber(),
+                            priorLoanStatus,
+                            "OVERDUE",
+                            "LOAN_DISBURSEMENT",
+                            "127.0.0.1"
+                    );
+                }
 
                 // FR-025: Flag borrower profile and credit line as DELINQUENT
                 if (!"DELINQUENT".equalsIgnoreCase(borrower.getAccountStatus())) {
@@ -131,11 +159,14 @@ public class DelinquencyService {
                 loanDisbursementRepository.save(loan);
 
                 penaltiesAppliedCount++;
-                auditLogService.log(
+                auditLogService.logChange(
                         "PENALTY_APPLIED",
                         "SYSTEM_SCHEDULER",
                         borrower.getEmail(),
                         "Overdue penalty of PHP " + computedPenalty + " (+PHP " + delta + ") applied to Loan #" + loan.getId() + " Installment #" + inst.getInstallmentNumber() + " (" + daysPastDue + " days past due)",
+                        "PHP " + existingPenalty,
+                        "PHP " + computedPenalty,
+                        "AMORTIZATION_SCHEDULE",
                         "127.0.0.1"
                 );
             }
@@ -151,6 +182,9 @@ public class DelinquencyService {
                         inst.getTotalDue(),
                         inst.getPenaltyFee()
                 );
+                // FR-030 (Could Have): Optional SMS alert
+                BigDecimal totalPayable = inst.getTotalDue().add(inst.getPenaltyFee());
+                twilioSmsService.sendOverdueSms(borrower, loan.getId(), inst.getInstallmentNumber(), totalPayable.toPlainString());
             }
 
             amortizationScheduleRepository.save(inst);
@@ -160,6 +194,7 @@ public class DelinquencyService {
         summary.put("evaluatedAt", LocalDate.now().toString());
         summary.put("gracePeriodDays", graceDays);
         summary.put("dailyPenaltyRate", dailyRate);
+        summary.put("fixedLateFee", fixedLateFee);
         summary.put("markedOverdue", markedOverdueCount);
         summary.put("penaltiesApplied", penaltiesAppliedCount);
         return summary;
@@ -169,12 +204,12 @@ public class DelinquencyService {
      * FR-028: Daily notification routine sending due-date reminder emails 3 days and 1 day prior.
      */
     @Scheduled(cron = "0 0 8 * * *", zone = "Asia/Manila")
-    @Transactional(readOnly = true)
+    @Transactional
     public int dispatchDueDateReminders() {
         LocalDate today = LocalDate.now();
         List<LocalDate> targetDates = Arrays.asList(today.plusDays(1), today.plusDays(3));
         List<AmortizationSchedule> upcoming = amortizationScheduleRepository
-                .findByStatusAndDueDateIn("PENDING", targetDates);
+                .findByStatusInAndDueDateIn(Arrays.asList("UNPAID", "PENDING"), targetDates);
 
         int sent = 0;
         for (AmortizationSchedule inst : upcoming) {
@@ -196,9 +231,6 @@ public class DelinquencyService {
         return sent;
     }
 
-    /**
-     * Returns all overdue installments with borrower details for underwriter monitoring.
-     */
     @Transactional(readOnly = true)
     public List<Map<String, Object>> getDelinquentAccounts() {
         List<AmortizationSchedule> overdueList = amortizationScheduleRepository.findByStatusOrderByDueDateAsc("OVERDUE");
@@ -215,6 +247,7 @@ public class DelinquencyService {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("installmentId", inst.getId());
             item.put("loanId", loan.getId());
+            item.put("loanReferenceNo", loan.getLoanReferenceNo());
             item.put("installmentNumber", inst.getInstallmentNumber());
             item.put("borrowerId", borrower.getId());
             item.put("borrowerName", borrower.getFirstName() + " " + borrower.getLastName());
@@ -230,16 +263,15 @@ public class DelinquencyService {
         return result;
     }
 
-    /**
-     * Returns due-date reminders and overdue billing alerts for a specific borrower.
-     */
     @Transactional(readOnly = true)
     public List<Map<String, Object>> getBorrowerBillingAlerts(String borrowerEmail) {
         User user = userRepository.findByEmail(borrowerEmail)
                 .orElseThrow(() -> new RuntimeException("User not found: " + borrowerEmail));
 
         List<AmortizationSchedule> unpaid = amortizationScheduleRepository
-                .findByLoanUserIdAndStatusInOrderByDueDateAsc(user.getId(), Arrays.asList("PENDING", "OVERDUE"));
+                .findByLoanUserIdAndStatusInOrderByDueDateAsc(
+                        user.getId(),
+                        Arrays.asList("UNPAID", "PENDING", "PARTIALLY_PAID", "OVERDUE"));
 
         LocalDate today = LocalDate.now();
         LocalDate reminderCutoff = today.plusDays(7);

@@ -14,6 +14,7 @@ import com.utangnaloob.entity.*;
 import com.utangnaloob.repository.CreditLineRepository;
 import com.utangnaloob.repository.KycProfileRepository;
 import com.utangnaloob.repository.PasswordResetTokenRepository;
+import com.utangnaloob.repository.RefreshTokenRepository;
 import com.utangnaloob.repository.RoleRepository;
 import com.utangnaloob.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -55,6 +56,9 @@ public class AuthService {
 
     @Autowired
     private PasswordResetTokenRepository passwordResetTokenRepository;
+
+    @Autowired
+    private RefreshTokenRepository refreshTokenRepository;
 
     @Autowired
     private PasswordEncoder encoder;
@@ -118,6 +122,7 @@ public class AuthService {
         return ResponseEntity.ok(new MessageResponse("User account created successfully! You can now log in.", true));
     }
 
+    @Transactional
     public ResponseEntity<?> authenticateUser(LoginRequest loginRequest, String ipAddress) {
         Authentication authentication = authenticationManager.authenticate(
                 new UsernamePasswordAuthenticationToken(
@@ -134,6 +139,14 @@ public class AuthService {
                 .map(GrantedAuthority::getAuthority)
                 .collect(Collectors.toList());
 
+        User user = userRepository.findByEmail(userDetails.getUsername()).orElse(null);
+        String refreshTokenStr = null;
+        if (user != null) {
+            refreshTokenRepository.deleteByUser(user);
+            refreshTokenStr = UUID.randomUUID().toString();
+            refreshTokenRepository.save(new RefreshToken(refreshTokenStr, user, 7));
+        }
+
         auditLogService.log(
                 "USER_LOGIN",
                 userDetails.getUsername(),
@@ -144,6 +157,7 @@ public class AuthService {
 
         return ResponseEntity.ok(new AuthResponse(
                 jwt,
+                refreshTokenStr,
                 userDetails.getId(),
                 userDetails.getUsername(),
                 userDetails.getFirstName(),
@@ -153,7 +167,45 @@ public class AuthService {
         ));
     }
 
+    @Transactional
+    public ResponseEntity<?> refreshAccessToken(String refreshTokenStr, String ipAddress) {
+        if (refreshTokenStr == null || refreshTokenStr.isBlank()) {
+            return ResponseEntity.badRequest().body(new MessageResponse("Refresh token is required.", false));
+        }
+
+        Optional<RefreshToken> rtOpt = refreshTokenRepository.findByToken(refreshTokenStr.trim());
+        if (rtOpt.isEmpty()) {
+            return ResponseEntity.status(401).body(new MessageResponse("Invalid refresh token.", false));
+        }
+
+        RefreshToken rt = rtOpt.get();
+        if (rt.isRevoked() || rt.isExpired()) {
+            return ResponseEntity.status(401).body(new MessageResponse("Refresh token is expired or revoked. Please sign in again.", false));
+        }
+
+        User user = rt.getUser();
+        String newAccessToken = jwtUtils.generateTokenFromEmail(user.getEmail());
+        List<String> roles = user.getRoles().stream()
+                .map(r -> r.getName().name())
+                .collect(Collectors.toList());
+
+        return ResponseEntity.ok(new AuthResponse(
+                newAccessToken,
+                rt.getToken(),
+                user.getId(),
+                user.getEmail(),
+                user.getFirstName(),
+                user.getLastName(),
+                user.getAccountStatus(),
+                roles
+        ));
+    }
+
+    @Transactional
     public ResponseEntity<?> logoutUser(String email, String ipAddress) {
+        if (email != null) {
+            userRepository.findByEmail(email).ifPresent(u -> refreshTokenRepository.deleteByUser(u));
+        }
         SecurityContextHolder.clearContext();
         auditLogService.log(
                 "USER_LOGOUT",

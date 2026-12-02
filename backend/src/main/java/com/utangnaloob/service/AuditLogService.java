@@ -20,29 +20,36 @@ public class AuditLogService {
         auditLogRepository.save(auditLog);
     }
 
+    public void logChange(String action, String performedBy, String targetUser, String details,
+                          String priorValue, String newValue, String affectedEntity, String ipAddress) {
+        AuditLog auditLog = new AuditLog(action, performedBy, targetUser, details, priorValue, newValue, affectedEntity, ipAddress);
+        auditLogRepository.save(auditLog);
+    }
+
     public List<AuditLogDto> getRecentLogs() {
         return auditLogRepository.findTop50ByOrderByTimestampDesc().stream()
-                .map(log -> new AuditLogDto(
-                        log.getId(),
-                        log.getAction(),
-                        log.getPerformedBy(),
-                        log.getTargetUser(),
-                        log.getDetails(),
-                        log.getIpAddress(),
-                        log.getTimestamp()))
+                .map(this::toDto)
                 .collect(Collectors.toList());
     }
 
     public List<AuditLogDto> getLogsByAction(String action) {
         return auditLogRepository.findByActionOrderByTimestampDesc(action).stream()
-                .map(log -> new AuditLogDto(
-                        log.getId(),
-                        log.getAction(),
-                        log.getPerformedBy(),
-                        log.getTargetUser(),
-                        log.getDetails(),
-                        log.getIpAddress(),
-                        log.getTimestamp()))
+                .map(this::toDto)
                 .collect(Collectors.toList());
+    }
+
+    private AuditLogDto toDto(AuditLog log) {
+        return new AuditLogDto(
+                log.getId(),
+                log.getAction(),
+                log.getPerformedBy(),
+                log.getTargetUser(),
+                log.getDetails(),
+                log.getPriorValue(),
+                log.getNewValue(),
+                log.getAffectedEntity(),
+                log.getIpAddress(),
+                log.getTimestamp()
+        );
     }
 }

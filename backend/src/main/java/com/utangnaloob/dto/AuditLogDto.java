@@ -9,6 +9,9 @@ public class AuditLogDto {
     private String performedBy;
     private String targetUser;
     private String details;
+    private String priorValue;
+    private String newValue;
+    private String affectedEntity;
     private String ipAddress;
     private LocalDateTime timestamp;
 
@@ -23,6 +26,14 @@ public class AuditLogDto {
         this.details = details;
         this.ipAddress = ipAddress;
         this.timestamp = timestamp;
+    }
+
+    public AuditLogDto(Long id, String action, String performedBy, String targetUser, String details,
+                       String priorValue, String newValue, String affectedEntity, String ipAddress, LocalDateTime timestamp) {
+        this(id, action, performedBy, targetUser, details, ipAddress, timestamp);
+        this.priorValue = priorValue;
+        this.newValue = newValue;
+        this.affectedEntity = affectedEntity;
     }
 
     public Long getId() {
@@ -63,6 +74,30 @@ public class AuditLogDto {
 
     public void setDetails(String details) {
         this.details = details;
+    }
+
+    public String getPriorValue() {
+        return priorValue;
+    }
+
+    public void setPriorValue(String priorValue) {
+        this.priorValue = priorValue;
+    }
+
+    public String getNewValue() {
+        return newValue;
+    }
+
+    public void setNewValue(String newValue) {
+        this.newValue = newValue;
+    }
+
+    public String getAffectedEntity() {
+        return affectedEntity;
+    }
+
+    public void setAffectedEntity(String affectedEntity) {
+        this.affectedEntity = affectedEntity;
     }
 
     public String getIpAddress() {

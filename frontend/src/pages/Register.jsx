@@ -38,7 +38,11 @@ export default function Register({ onNavigate }) {
     if (formData.password !== formData.confirmPassword) {
       errs.confirmPassword = 'Passwords do not match';
     }
-    if (!formData.phoneNumber.trim()) errs.phoneNumber = 'Phone number is required';
+    if (!formData.phoneNumber.trim()) {
+      errs.phoneNumber = 'Phone number is required';
+    } else if (!/^(\+?63|0)9\d{9}$/.test(formData.phoneNumber.trim())) {
+      errs.phoneNumber = 'Use valid Philippine mobile format (+639XXXXXXXXX or 09XXXXXXXXX)';
+    }
     if (!formData.address.trim()) errs.address = 'Residential address is required';
     if (!formData.monthlyIncome || formData.monthlyIncome <= 0) {
       errs.monthlyIncome = 'Declared monthly income must be greater than zero';

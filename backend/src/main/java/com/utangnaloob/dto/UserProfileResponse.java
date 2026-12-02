@@ -24,10 +24,14 @@ public class UserProfileResponse {
     private String idType;
     private String idNumber;
     private String idDocumentUrl;
+    private String idDocumentPublicId;
     private String proofOfIncomeType;
     private String proofOfIncomeUrl;
+    private String proofOfIncomePublicId;
     private Double verifiedMonthlyIncome;
+    private Double recommendedCreditLimit;
     private String notesOrRejectionReason;
+    private LocalDateTime submittedAt;
 
     // Associated Credit line info
     private BigDecimal approvedCreditLimit;
@@ -167,6 +171,14 @@ public class UserProfileResponse {
         this.idDocumentUrl = idDocumentUrl;
     }
 
+    public String getIdDocumentPublicId() {
+        return idDocumentPublicId;
+    }
+
+    public void setIdDocumentPublicId(String idDocumentPublicId) {
+        this.idDocumentPublicId = idDocumentPublicId;
+    }
+
     public String getProofOfIncomeType() {
         return proofOfIncomeType;
     }
@@ -183,6 +195,14 @@ public class UserProfileResponse {
         this.proofOfIncomeUrl = proofOfIncomeUrl;
     }
 
+    public String getProofOfIncomePublicId() {
+        return proofOfIncomePublicId;
+    }
+
+    public void setProofOfIncomePublicId(String proofOfIncomePublicId) {
+        this.proofOfIncomePublicId = proofOfIncomePublicId;
+    }
+
     public Double getVerifiedMonthlyIncome() {
         return verifiedMonthlyIncome;
     }
@@ -191,12 +211,28 @@ public class UserProfileResponse {
         this.verifiedMonthlyIncome = verifiedMonthlyIncome;
     }
 
+    public Double getRecommendedCreditLimit() {
+        return recommendedCreditLimit;
+    }
+
+    public void setRecommendedCreditLimit(Double recommendedCreditLimit) {
+        this.recommendedCreditLimit = recommendedCreditLimit;
+    }
+
     public String getNotesOrRejectionReason() {
         return notesOrRejectionReason;
     }
 
     public void setNotesOrRejectionReason(String notesOrRejectionReason) {
         this.notesOrRejectionReason = notesOrRejectionReason;
+    }
+
+    public LocalDateTime getSubmittedAt() {
+        return submittedAt;
+    }
+
+    public void setSubmittedAt(LocalDateTime submittedAt) {
+        this.submittedAt = submittedAt;
     }
 
     public BigDecimal getApprovedCreditLimit() {

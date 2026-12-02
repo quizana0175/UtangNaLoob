@@ -13,5 +13,7 @@ public interface KycProfileRepository extends JpaRepository<KycProfile, Long> {
     Optional<KycProfile> findByUser(User user);
     Optional<KycProfile> findByUserId(Long userId);
     List<KycProfile> findByKycStatusOrderBySubmittedAtDesc(String kycStatus);
+    List<KycProfile> findByKycStatusInOrderBySubmittedAtAsc(List<String> kycStatuses);
     long countByKycStatus(String kycStatus);
+    long countByKycStatusIn(List<String> kycStatuses);
 }

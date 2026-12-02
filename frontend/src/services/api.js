@@ -1,15 +1,15 @@
 const API_BASE_URL = 'http://localhost:8080/api';
 
-export const getAuthToken = () => {
-  return localStorage.getItem('token');
+export const getAuthToken = () => localStorage.getItem('token');
+export const setAuthToken = (token) => {
+  if (token) localStorage.setItem('token', token);
+  else localStorage.removeItem('token');
 };
 
-export const setAuthToken = (token) => {
-  if (token) {
-    localStorage.setItem('token', token);
-  } else {
-    localStorage.removeItem('token');
-  }
+export const getRefreshToken = () => localStorage.getItem('refreshToken');
+export const setRefreshToken = (token) => {
+  if (token) localStorage.setItem('refreshToken', token);
+  else localStorage.removeItem('refreshToken');
 };
 
 export const getStoredUser = () => {
@@ -22,22 +22,70 @@ export const getStoredUser = () => {
 };
 
 export const setStoredUser = (user) => {
-  if (user) {
-    localStorage.setItem('user', JSON.stringify(user));
-  } else {
-    localStorage.removeItem('user');
-  }
+  if (user) localStorage.setItem('user', JSON.stringify(user));
+  else localStorage.removeItem('user');
 };
 
 export const removeAuth = () => {
   localStorage.removeItem('token');
+  localStorage.removeItem('refreshToken');
   localStorage.removeItem('user');
 };
 
-export async function request(endpoint, options = {}) {
+export function resolveApiUrl(pathOrUrl) {
+  if (!pathOrUrl) return '';
+  if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://') || pathOrUrl.startsWith('data:')) {
+    return pathOrUrl;
+  }
+  const baseRoot = API_BASE_URL.replace(/\/api$/, '');
+  return pathOrUrl.startsWith('/') ? `${baseRoot}${pathOrUrl}` : `${baseRoot}/${pathOrUrl}`;
+}
+
+export async function fetchAuthorizedDocumentUrl(pathOrUrl) {
+  if (!pathOrUrl) return null;
+  if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
+    return { url: pathOrUrl, isPdf: pathOrUrl.toLowerCase().includes('.pdf'), isBlob: false };
+  }
   const token = getAuthToken();
+  const fullUrl = resolveApiUrl(pathOrUrl);
+  const res = await fetch(fullUrl, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {}
+  });
+  if (!res.ok) {
+    throw new Error('Unable to load protected document');
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const isPdf = blob.type === 'application/pdf' || pathOrUrl.toLowerCase().endsWith('.pdf');
+  return { url: objectUrl, isPdf, isBlob: true };
+}
+
+async function tryRefreshAccessToken() {
+  const rt = getRefreshToken();
+  if (!rt) return null;
+  try {
+    const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: rt })
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.token) {
+      setAuthToken(data.token);
+      return data.token;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+}
+
+export async function request(endpoint, options = {}, isRetry = false) {
+  const token = getAuthToken();
+  const isFormData = options.body instanceof FormData;
   const headers = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(options.headers || {})
   };
 
@@ -53,7 +101,14 @@ export async function request(endpoint, options = {}) {
   const data = await response.json().catch(() => null);
 
   if (!response.ok) {
-    if (response.status === 401) {
+    if (response.status === 401 && !isRetry && !endpoint.startsWith('/auth/login') && !endpoint.startsWith('/auth/refresh')) {
+      const newToken = await tryRefreshAccessToken();
+      if (newToken) {
+        return request(endpoint, options, true);
+      }
+      removeAuth();
+      window.dispatchEvent(new Event('auth:unauthorized'));
+    } else if (response.status === 401) {
       removeAuth();
       window.dispatchEvent(new Event('auth:unauthorized'));
     }
@@ -111,20 +166,49 @@ export const userApi = {
 // Borrower Lending & Repayment Endpoints
 export const borrowerApi = {
   getDashboard: () => request('/borrower/dashboard'),
+  uploadKycDocument: (file, docCategory) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('docCategory', docCategory);
+    return request('/borrower/kyc/upload', {
+      method: 'POST',
+      body: formData
+    });
+  },
   submitKyc: (kycData) => request('/borrower/kyc/submit', {
     method: 'POST',
     body: JSON.stringify(kycData)
+  }),
+  simulateLoan: (loanData) => request('/borrower/loans/simulate', {
+    method: 'POST',
+    body: JSON.stringify(loanData)
   }),
   requestLoan: (loanData) => request('/borrower/loans/request', {
     method: 'POST',
     body: JSON.stringify(loanData)
   }),
   getMyLoans: () => request('/borrower/loans'),
+  createCheckoutSession: (paymentData) => request('/borrower/payments/checkout-session', {
+    method: 'POST',
+    body: JSON.stringify(paymentData)
+  }),
   payInstallment: (paymentData) => request('/borrower/loans/pay', {
     method: 'POST',
     body: JSON.stringify(paymentData)
   }),
-  getPaymentHistory: () => request('/borrower/loans/payments')
+  getPaymentHistory: () => request('/borrower/loans/payments'),
+  getConfig: () => request('/borrower/config'),
+  getAlerts: () => request('/borrower/alerts'),
+  getNotifications: () => request('/borrower/notifications')
+};
+
+// Hosted Checkout Endpoints (Public Sandbox Gateway)
+export const checkoutApi = {
+  getSession: (sessionId) => request(`/public/checkout/${encodeURIComponent(sessionId)}`),
+  completeSandbox: (sessionId, paymentMethod) => request(`/public/checkout/${encodeURIComponent(sessionId)}/complete`, {
+    method: 'POST',
+    body: JSON.stringify({ paymentMethod })
+  })
 };
 
 // Underwriter Endpoints
@@ -133,6 +217,19 @@ export const underwriterApi = {
   reviewApplicant: (userId, reviewData) => request(`/underwriter/review/${userId}`, {
     method: 'POST',
     body: JSON.stringify(reviewData)
+  }),
+  getVerifiedBorrowers: () => request('/underwriter/borrowers'),
+  overrideCreditLimit: (userId, data) => request(`/underwriter/credit-limit/${userId}`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
+  getDelinquencies: () => request('/underwriter/delinquencies'),
+  getPenaltyLogs: () => request('/underwriter/penalty-logs'),
+  runDelinquencyCheck: () => request('/underwriter/delinquencies/run-check', {
+    method: 'POST'
+  }),
+  dispatchReminders: () => request('/underwriter/reminders/dispatch', {
+    method: 'POST'
   })
 };
 

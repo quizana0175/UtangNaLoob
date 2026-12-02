@@ -47,15 +47,54 @@
       }
     };
     const setStoredUser = (u) => u ? localStorage.setItem('user', JSON.stringify(u)) : localStorage.removeItem('user');
+    const getRefreshToken = () => localStorage.getItem('refreshToken');
+    const setRefreshToken = (t) => t ? localStorage.setItem('refreshToken', t) : localStorage.removeItem('refreshToken');
     const removeAuth = () => {
       localStorage.removeItem('token');
+      localStorage.removeItem('refreshToken');
       localStorage.removeItem('user');
     };
 
-    async function request(endpoint, options = {}) {
+    function resolveApiUrl(pathOrUrl) {
+      if (!pathOrUrl) return '';
+      if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://') || pathOrUrl.startsWith('data:')) return pathOrUrl;
+      const baseRoot = API_BASE_URL.replace(/\/api$/, '');
+      return pathOrUrl.startsWith('/') ? `${baseRoot}${pathOrUrl}` : `${baseRoot}/${pathOrUrl}`;
+    }
+
+    async function fetchAuthorizedDocumentUrl(pathOrUrl) {
+      if (!pathOrUrl) return null;
+      if (pathOrUrl.startsWith('http://') || pathOrUrl.startsWith('https://')) {
+        return { url: pathOrUrl, isPdf: pathOrUrl.toLowerCase().includes('.pdf'), isBlob: false };
+      }
       const token = getAuthToken();
+      const res = await fetch(resolveApiUrl(pathOrUrl), { headers: token ? { 'Authorization': `Bearer ${token}` } : {} });
+      if (!res.ok) throw new Error('Unable to load protected document');
+      const blob = await res.blob();
+      return { url: URL.createObjectURL(blob), isPdf: blob.type === 'application/pdf' || pathOrUrl.toLowerCase().endsWith('.pdf'), isBlob: true };
+    }
+
+    async function tryRefreshAccessToken() {
+      const rt = getRefreshToken();
+      if (!rt) return null;
+      try {
+        const res = await fetch(`${API_BASE_URL}/auth/refresh`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refreshToken: rt })
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (data?.token) { setAuthToken(data.token); return data.token; }
+        return null;
+      } catch (e) { return null; }
+    }
+
+    async function request(endpoint, options = {}, isRetry = false) {
+      const token = getAuthToken();
+      const isFormData = options.body instanceof FormData;
       const headers = {
-        'Content-Type': 'application/json',
+        ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
         ...(options.headers || {})
       };
       if (token) headers['Authorization'] = `Bearer ${token}`;
@@ -64,7 +103,12 @@
       const data = await res.json().catch(() => null);
 
       if (!res.ok) {
-        if (res.status === 401) {
+        if (res.status === 401 && !isRetry && !endpoint.startsWith('/auth/login') && !endpoint.startsWith('/auth/refresh')) {
+          const newTok = await tryRefreshAccessToken();
+          if (newTok) return request(endpoint, options, true);
+          removeAuth();
+          window.dispatchEvent(new Event('auth:unauthorized'));
+        } else if (res.status === 401) {
           removeAuth();
           window.dispatchEvent(new Event('auth:unauthorized'));
         }
@@ -94,22 +138,68 @@
 
     const borrowerApi = {
       getDashboard: () => request('/borrower/dashboard'),
+      uploadKycDocument: (file, docCategory) => {
+        const fd = new FormData();
+        fd.append('file', file);
+        fd.append('docCategory', docCategory);
+        return request('/borrower/kyc/upload', { method: 'POST', body: fd });
+      },
       submitKyc: (d) => request('/borrower/kyc/submit', { method: 'POST', body: JSON.stringify(d) }),
+      simulateLoan: (d) => request('/borrower/loans/simulate', { method: 'POST', body: JSON.stringify(d) }),
       requestLoan: (d) => request('/borrower/loans/request', { method: 'POST', body: JSON.stringify(d) }),
       getMyLoans: () => request('/borrower/loans'),
+      createCheckoutSession: (d) => request('/borrower/payments/checkout-session', { method: 'POST', body: JSON.stringify(d) }),
       payInstallment: (d) => request('/borrower/loans/pay', { method: 'POST', body: JSON.stringify(d) }),
       getPaymentHistory: () => request('/borrower/loans/payments'),
       getConfig: () => request('/borrower/config'),
-      getAlerts: () => request('/borrower/alerts')
+      getAlerts: () => request('/borrower/alerts'),
+      getNotifications: () => request('/borrower/notifications')
+    };
+
+    const checkoutApi = {
+      getSession: (id) => request(`/public/checkout/${encodeURIComponent(id)}`),
+      completeSandbox: (id, paymentMethod) => request(`/public/checkout/${encodeURIComponent(id)}/complete`, { method: 'POST', body: JSON.stringify({ paymentMethod }) })
     };
 
     const underwriterApi = {
       getQueue: () => request('/underwriter/queue'),
       reviewApplicant: (id, d) => request(`/underwriter/review/${id}`, { method: 'POST', body: JSON.stringify(d) }),
+      getVerifiedBorrowers: () => request('/underwriter/borrowers'),
+      overrideCreditLimit: (id, d) => request(`/underwriter/credit-limit/${id}`, { method: 'POST', body: JSON.stringify(d) }),
       getDelinquencies: () => request('/underwriter/delinquencies'),
       getPenaltyLogs: () => request('/underwriter/penalty-logs'),
-      runDelinquencyCheck: () => request('/underwriter/delinquencies/run-check', { method: 'POST' })
+      runDelinquencyCheck: () => request('/underwriter/delinquencies/run-check', { method: 'POST' }),
+      dispatchReminders: () => request('/underwriter/reminders/dispatch', { method: 'POST' })
     };
+
+    function SecureDocumentViewer({ url, label, className = 'w-full h-44' }) {
+      const [resolved, setResolved] = useState(null);
+      const [err, setErr] = useState(false);
+      useEffect(() => {
+        let active = true;
+        let blobToRevoke = null;
+        setResolved(null); setErr(false);
+        if (!url) return;
+        fetchAuthorizedDocumentUrl(url).then(res => {
+          if (!active) { if (res?.isBlob && res?.url) URL.revokeObjectURL(res.url); return; }
+          if (res?.isBlob) blobToRevoke = res.url;
+          setResolved(res);
+        }).catch(() => { if (active) setErr(true); });
+        return () => { active = false; if (blobToRevoke) URL.revokeObjectURL(blobToRevoke); };
+      }, [url]);
+      if (!url) return <div className={`${className} rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center text-xs text-slate-500`}>No document</div>;
+      if (err) return <div className={`${className} rounded-xl bg-slate-900 border border-rose-800/40 flex items-center justify-center text-xs text-rose-300 p-2 text-center`}>Unable to preview document</div>;
+      if (!resolved) return <div className={`${className} rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center text-xs text-slate-400`}>Loading secure preview...</div>;
+      if (resolved.isPdf) {
+        return (
+          <div className={`${className} rounded-xl overflow-hidden bg-slate-900 border border-slate-800 flex flex-col`}>
+            <iframe src={resolved.url} title={label || 'PDF'} className="w-full flex-1 bg-white" />
+            <a href={resolved.url} target="_blank" rel="noopener noreferrer" className="text-[11px] text-emerald-400 text-center py-1 bg-slate-950">Open PDF</a>
+          </div>
+        );
+      }
+      return <img src={resolved.url} alt={label || 'Document'} className={`${className} object-cover rounded-xl border border-slate-800 bg-slate-900`} />;
+    }
 
     const adminApi = {
       getMetrics: () => request('/admin/metrics'),
@@ -141,6 +231,7 @@
         const res = await authApi.login(creds);
         setToken(res.token);
         setAuthToken(res.token);
+        if (res.refreshToken) setRefreshToken(res.refreshToken);
         const userObj = {
           id: res.id,
           email: res.email,
@@ -581,39 +672,139 @@
       );
     }
 
-    // Borrower Dashboard View (with Lending Requests & Digital Repayments)
-    function BorrowerDashboardView() {
+    // Hosted Digital Repayment Checkout View (FR-018 / FR-019)
+    function CheckoutView({ sessionId, onNavigate }) {
+      const [session, setSession] = useState(null);
+      const [selectedMethod, setSelectedMethod] = useState('GCASH');
+      const [loading, setLoading] = useState(true);
+      const [processing, setProcessing] = useState(false);
+      const [result, setResult] = useState(null);
+      const [error, setError] = useState('');
+
+      useEffect(() => {
+        if (!sessionId) return;
+        setLoading(true);
+        checkoutApi.getSession(sessionId)
+          .then(data => { setSession(data); if (data?.paymentMethod) setSelectedMethod(data.paymentMethod); })
+          .catch(err => setError(err.message || 'Checkout session not found.'))
+          .finally(() => setLoading(false));
+      }, [sessionId]);
+
+      const handleComplete = async () => {
+        setProcessing(true);
+        setError('');
+        try {
+          const res = await checkoutApi.completeSandbox(sessionId, selectedMethod);
+          setResult(res);
+          if (res?.session) setSession(res.session);
+        } catch (err) {
+          setError(err.message || 'Payment verification failed.');
+        } finally {
+          setProcessing(false);
+        }
+      };
+
+      if (loading) return <div className="p-12 text-center text-slate-400">Loading hosted checkout session...</div>;
+
+      return (
+        <div className="max-w-lg mx-auto px-4 py-10">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-5">
+            <div className="flex justify-between items-center border-b border-slate-800 pb-4">
+              <div>
+                <span className="text-[11px] font-bold uppercase text-emerald-400">{session?.provider || 'PAYMONGO_SANDBOX'} Hosted Checkout</span>
+                <h1 className="text-xl font-extrabold text-white">Utang na Loob Digital Repayment</h1>
+              </div>
+              <span className="text-xs px-2.5 py-1 rounded-full font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+                {result ? 'COMPLETED' : session?.status || 'PENDING'}
+              </span>
+            </div>
+
+            {error && <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm">{error}</div>}
+
+            {session && !result && session.status !== 'COMPLETED' && (
+              <>
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-5 text-center space-y-1">
+                  <div className="text-xs text-slate-400 uppercase font-semibold">Amount Payable</div>
+                  <div className="text-3xl font-black text-emerald-400">₱ {Number(session.amount || 0).toLocaleString('en-PH', { minimumFractionDigits: 2 })}</div>
+                  <div className="text-xs text-slate-500">Loan #{session.loanId} {session.installmentId ? `• Installment #${session.installmentId}` : ''}</div>
+                  <div className="text-[11px] font-mono text-slate-600">{session.sessionId}</div>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {[{ id: 'GCASH', label: 'GCash' }, { id: 'MAYA', label: 'Maya' }, { id: 'BANK_CARD', label: 'Visa / MC' }].map(m => (
+                    <button key={m.id} type="button" onClick={() => setSelectedMethod(m.id)}
+                      className={`p-3 rounded-xl border text-xs font-bold ${selectedMethod === m.id ? 'bg-emerald-500/10 border-emerald-500 text-emerald-300' : 'bg-slate-950 border-slate-800 text-slate-400'}`}>
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <button type="button" disabled={processing} onClick={handleComplete}
+                  className="w-full py-3.5 bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-bold rounded-xl text-sm shadow-lg disabled:opacity-50">
+                  {processing ? 'Signing Webhook & Reconciling...' : `Authorize & Pay ₱${Number(session.amount || 0).toFixed(2)} via ${selectedMethod}`}
+                </button>
+                <button type="button" onClick={() => onNavigate('/dashboard/borrower')}
+                  className="w-full py-2.5 bg-slate-800 text-slate-300 rounded-xl text-xs font-semibold">Cancel &amp; Return</button>
+              </>
+            )}
+
+            {(result || session?.status === 'COMPLETED') && (
+              <div className="space-y-4">
+                <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-sm font-bold">
+                  ✓ Payment Verified &amp; HMAC-SHA256 Webhook Reconciled
+                  <p className="text-xs font-normal text-emerald-300/90 mt-1">{result?.receipt?.message || 'Your revolving credit limit has been restored.'}</p>
+                </div>
+                {result?.receipt && (
+                  <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-2 text-xs">
+                    <div className="flex justify-between"><span className="text-slate-400">Reference:</span><span className="font-mono text-emerald-400">{result.receipt.transactionReference}</span></div>
+                    <div className="flex justify-between"><span className="text-slate-400">Amount Paid:</span><span className="font-bold text-white">₱{Number(result.receipt.amountPaid || 0).toLocaleString()}</span></div>
+                    <div className="flex justify-between"><span className="text-slate-400">Available Limit:</span><span className="font-bold text-emerald-400">₱{Number(result.receipt.newAvailableBalance || 0).toLocaleString()}</span></div>
+                    <div className="flex justify-between"><span className="text-slate-400">Remaining Loan Balance:</span><span className="font-bold text-amber-300">₱{Number(result.receipt.remainingLoanBalance || 0).toLocaleString()}</span></div>
+                  </div>
+                )}
+                <button type="button" onClick={() => onNavigate('/dashboard/borrower')}
+                  className="w-full py-3 bg-emerald-500 text-slate-950 font-bold rounded-xl text-sm">Return to Borrower Dashboard</button>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    // Borrower Dashboard View (with Multi-Step KYC, Simulator, Hosted Checkout & Notifications)
+    function BorrowerDashboardView({ onNavigate }) {
       const { user } = useAuth();
       const [profile, setProfile] = useState(null);
       const [loans, setLoans] = useState([]);
       const [payments, setPayments] = useState([]);
       const [alerts, setAlerts] = useState([]);
+      const [notifications, setNotifications] = useState([]);
       const [loanConfig, setLoanConfig] = useState({ monthlyInterestRate: 0.02, minLoanAmount: 1000, gracePeriodDays: 3, dailyLatePenaltyRate: 0.005 });
       const [loading, setLoading] = useState(true);
       const [actionMsg, setActionMsg] = useState(null);
+      const [showNotifications, setShowNotifications] = useState(false);
 
-      // KYC Modal
+      // Multi-Step KYC Wizard
       const [showKycModal, setShowKycModal] = useState(false);
+      const [kycStep, setKycStep] = useState(1);
       const [kycForm, setKycForm] = useState({
-        idType: 'UMID',
-        idNumber: '',
-        idDocumentUrl: 'https://images.unsplash.com/photo-1589829545856-d10d557cf95f?auto=format&fit=crop&w=600&q=80',
-        proofOfIncomeType: 'PAYSLIP',
-        proofOfIncomeUrl: 'https://images.unsplash.com/photo-1554224155-8d04cb21cd6c?auto=format&fit=crop&w=600&q=80',
-        monthlyIncome: 35000
+        phoneNumber: '', dateOfBirth: '', address: '', employmentStatus: 'EMPLOYED', monthlyIncome: 35000,
+        idType: 'UMID', idNumber: '', idDocumentUrl: '', idDocumentPublicId: '',
+        proofOfIncomeType: 'PAYSLIP', proofOfIncomeUrl: '', proofOfIncomePublicId: ''
       });
+      const [uploadingIdDoc, setUploadingIdDoc] = useState(false);
+      const [uploadingIncomeDoc, setUploadingIncomeDoc] = useState(false);
+      const [submittingKyc, setSubmittingKyc] = useState(false);
 
-      // Loan Modal
+      // Loan Simulator & Request Modal
       const [showLoanModal, setShowLoanModal] = useState(false);
       const [loanForm, setLoanForm] = useState({
-        amount: 5000,
-        installmentTermMonths: 3,
-        repaymentFrequency: 'MONTHLY',
-        loanPurpose: 'Personal / Emergency Cash Advance'
+        amount: 5000, installmentTermMonths: 3, repaymentFrequency: 'MONTHLY',
+        loanPurpose: 'Personal / Emergency Cash Advance', disbursementChannel: 'GCASH', disbursementAccount: ''
       });
+      const [simulation, setSimulation] = useState(null);
+      const [simulating, setSimulating] = useState(false);
       const [submittingLoan, setSubmittingLoan] = useState(false);
 
-      // Repayment Modal
+      // Hosted Checkout Launcher
       const [selectedInstallment, setSelectedInstallment] = useState(null);
       const [selectedLoan, setSelectedLoan] = useState(null);
       const [payMethod, setPayMethod] = useState('GCASH');
@@ -621,21 +812,36 @@
 
       const loadData = async () => {
         try {
-          const [prof, userLoans, userPayments, userAlerts, cfg] = await Promise.all([
+          const [prof, userLoans, userPayments, userAlerts, cfg, userNotifs] = await Promise.all([
             borrowerApi.getDashboard(),
             borrowerApi.getMyLoans().catch(() => []),
             borrowerApi.getPaymentHistory().catch(() => []),
             borrowerApi.getAlerts().catch(() => []),
-            borrowerApi.getConfig().catch(() => null)
+            borrowerApi.getConfig().catch(() => null),
+            borrowerApi.getNotifications().catch(() => [])
           ]);
           setProfile(prof);
-          setLoans(userLoans);
-          setPayments(userPayments);
+          setLoans(Array.isArray(userLoans) ? userLoans : []);
+          setPayments(Array.isArray(userPayments) ? userPayments : []);
           setAlerts(Array.isArray(userAlerts) ? userAlerts : []);
+          setNotifications(Array.isArray(userNotifs) ? userNotifs : []);
           if (cfg) setLoanConfig(cfg);
-          if (prof.monthlyIncome) {
-            setKycForm(prev => ({ ...prev, monthlyIncome: prof.monthlyIncome }));
-          }
+          setKycForm(prev => ({
+            ...prev,
+            phoneNumber: prof.phoneNumber || prev.phoneNumber,
+            dateOfBirth: prof.dateOfBirth || prev.dateOfBirth,
+            address: prof.address || prev.address,
+            employmentStatus: prof.employmentStatus || prev.employmentStatus,
+            monthlyIncome: prof.monthlyIncome || prev.monthlyIncome,
+            idType: prof.idType || prev.idType,
+            idNumber: prof.idNumber || prev.idNumber,
+            idDocumentUrl: prof.idDocumentUrl || prev.idDocumentUrl,
+            idDocumentPublicId: prof.idDocumentPublicId || prev.idDocumentPublicId,
+            proofOfIncomeType: prof.proofOfIncomeType || prev.proofOfIncomeType,
+            proofOfIncomeUrl: prof.proofOfIncomeUrl || prev.proofOfIncomeUrl,
+            proofOfIncomePublicId: prof.proofOfIncomePublicId || prev.proofOfIncomePublicId
+          }));
+          setLoanForm(prev => ({ ...prev, disbursementAccount: prev.disbursementAccount || prof.phoneNumber || '' }));
         } catch (err) {
           console.error(err);
         } finally {
@@ -645,16 +851,60 @@
 
       useEffect(() => { loadData(); }, []);
 
+      useEffect(() => {
+        if (!showLoanModal) return;
+        const minLoan = Number(loanConfig?.minLoanAmount) || 1000;
+        if (Number(loanForm.amount) < minLoan) { setSimulation(null); return; }
+        let cancelled = false;
+        setSimulating(true);
+        borrowerApi.simulateLoan({
+          amount: Number(loanForm.amount),
+          installmentTermMonths: Number(loanForm.installmentTermMonths),
+          repaymentFrequency: loanForm.repaymentFrequency
+        }).then(res => { if (!cancelled) setSimulation(res); })
+          .catch(() => { if (!cancelled) setSimulation(null); })
+          .finally(() => { if (!cancelled) setSimulating(false); });
+        return () => { cancelled = true; };
+      }, [showLoanModal, loanForm.amount, loanForm.installmentTermMonths, loanForm.repaymentFrequency, loanConfig]);
+
+      const handleFileUpload = async (file, docCategory) => {
+        if (!file) return;
+        if (file.size > 5 * 1024 * 1024) {
+          setActionMsg({ type: 'error', text: 'File exceeds 5MB maximum size limit.' });
+          return;
+        }
+        const isId = docCategory === 'ID_DOCUMENT';
+        if (isId) setUploadingIdDoc(true); else setUploadingIncomeDoc(true);
+        setActionMsg(null);
+        try {
+          const uploaded = await borrowerApi.uploadKycDocument(file, docCategory);
+          if (isId) setKycForm(prev => ({ ...prev, idDocumentUrl: uploaded.url, idDocumentPublicId: uploaded.publicId }));
+          else setKycForm(prev => ({ ...prev, proofOfIncomeUrl: uploaded.url, proofOfIncomePublicId: uploaded.publicId }));
+        } catch (err) {
+          setActionMsg({ type: 'error', text: err.message });
+        } finally {
+          if (isId) setUploadingIdDoc(false); else setUploadingIncomeDoc(false);
+        }
+      };
+
       const handleKycSubmit = async (e) => {
         e.preventDefault();
+        if (!kycForm.idDocumentUrl || !kycForm.proofOfIncomeUrl) {
+          setActionMsg({ type: 'error', text: 'Please upload both Government ID and Proof of Income files.' });
+          return;
+        }
+        setSubmittingKyc(true);
         setActionMsg(null);
         try {
           const res = await borrowerApi.submitKyc(kycForm);
           setActionMsg({ type: 'success', text: res.message });
           setShowKycModal(false);
+          setKycStep(1);
           await loadData();
         } catch (err) {
           setActionMsg({ type: 'error', text: err.message });
+        } finally {
+          setSubmittingKyc(false);
         }
       };
 
@@ -666,7 +916,7 @@
           const res = await borrowerApi.requestLoan(loanForm);
           setActionMsg({
             type: 'success',
-            text: `Disbursement of ₱${res.principalAmount?.toLocaleString()} approved! Amortization schedule generated across ${res.installments?.length} installments.`
+            text: `Cash advance ${res.loanReferenceNo || `#${res.id}`} of ₱${res.principalAmount?.toLocaleString()} disbursed via ${res.disbursementChannel || 'GCASH'} (Ref: ${res.disbursementReference || 'LOGGED'})!`
           });
           setShowLoanModal(false);
           await loadData();
@@ -677,26 +927,26 @@
         }
       };
 
-      const handlePayInstallment = async (e) => {
+      const handleStartHostedCheckout = async (e) => {
         e.preventDefault();
         if (!selectedLoan || !selectedInstallment) return;
         setSubmittingPay(true);
         setActionMsg(null);
         try {
-          const instDue = Number(selectedInstallment.totalDue || 0) + Number(selectedInstallment.penaltyFee || 0);
-          const res = await borrowerApi.payInstallment({
+          const instDue = Number(selectedInstallment.totalDue || 0) + Number(selectedInstallment.penaltyFee || 0) - Number(selectedInstallment.amountPaid || 0);
+          const session = await borrowerApi.createCheckoutSession({
             loanId: selectedLoan.id,
             installmentId: selectedInstallment.id,
-            amount: instDue,
+            amount: Math.max(1, Number(instDue.toFixed(2))),
             paymentMethod: payMethod
           });
           setSelectedInstallment(null);
           setSelectedLoan(null);
-          setActionMsg({
-            type: 'success',
-            text: `Payment of ₱${res.amountPaid?.toLocaleString()} via ${res.paymentMethod} verified! Ref: ${res.transactionReference}. Available revolving credit limit instantly replenished!`
-          });
-          await loadData();
+          if (session.checkoutUrl && session.checkoutUrl.startsWith('http')) {
+            window.open(session.checkoutUrl, '_blank', 'noopener,noreferrer');
+          } else {
+            onNavigate(`/checkout/${session.sessionId}`);
+          }
         } catch (err) {
           setActionMsg({ type: 'error', text: err.message });
         } finally {
@@ -707,18 +957,10 @@
       const approvedLimit = profile?.approvedCreditLimit || 0;
       const availableBalance = profile?.availableBalance || 0;
       const drawnBalance = profile?.drawnBalance || 0;
-      const kycStatus = profile?.kycStatus || 'NOT_SUBMITTED';
+      const kycStatus = profile?.kycStatus || 'UNSUBMITTED';
       const isKycVerified = kycStatus === 'VERIFIED';
-
+      const isDelinquent = profile?.accountStatus === 'DELINQUENT' || profile?.creditLineStatus === 'DELINQUENT';
       const minLoan = Number(loanConfig?.minLoanAmount) || 1000;
-      const monthlyRate = Number(loanConfig?.monthlyInterestRate) || 0.02;
-      const reqAmount = Number(loanForm.amount) || minLoan;
-      const reqTerm = Number(loanForm.installmentTermMonths) || 3;
-      const reqFreq = loanForm.repaymentFrequency;
-      const reqInterest = reqAmount * monthlyRate * reqTerm;
-      const reqFee = Math.max(150, reqAmount * 0.015);
-      const reqTotal = reqAmount + reqInterest + reqFee;
-      const reqCount = reqFreq === 'BI_WEEKLY' ? reqTerm * 2 : reqTerm;
 
       if (loading) return <div className="p-12 text-center text-slate-400">Loading Borrower Dashboard...</div>;
 
@@ -726,30 +968,50 @@
         <div className="max-w-7xl mx-auto px-4 py-8 space-y-6">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 shadow-xl">
             <div>
-              <h1 className="text-2xl sm:text-3xl font-extrabold text-white">
-                Kumusta, {profile?.firstName || user?.firstName}!
-              </h1>
-              <p className="text-slate-400 text-sm">Borrower Revolving Credit & Installment Schedule Portal</p>
+              <div className="flex flex-wrap items-center gap-2 mb-1">
+                <h1 className="text-2xl sm:text-3xl font-extrabold text-white">Kumusta, {profile?.firstName || user?.firstName}!</h1>
+                <span className={`text-xs px-2.5 py-0.5 rounded-full font-semibold border ${isDelinquent ? 'bg-rose-500/10 text-rose-400 border-rose-500/30' : profile?.creditLineStatus === 'ACTIVE' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' : 'bg-amber-500/10 text-amber-400 border-amber-500/30'}`}>
+                  {isDelinquent ? 'DELINQUENT' : (profile?.creditLineStatus || 'PENDING')}
+                </span>
+                <span className="text-xs px-2.5 py-0.5 rounded-full font-semibold bg-slate-950 border border-slate-700 text-slate-300">KYC: {kycStatus}</span>
+              </div>
+              <p className="text-slate-400 text-sm">Borrower Revolving Credit &amp; Installment Schedule Portal</p>
             </div>
             <div className="flex flex-wrap items-center gap-3">
+              <button onClick={() => setShowNotifications(!showNotifications)} className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-semibold border border-slate-700">
+                Inbox ({notifications.length})
+              </button>
               {!isKycVerified ? (
-                <button
-                  onClick={() => setShowKycModal(true)}
-                  className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-bold rounded-xl text-sm"
-                >
-                  {kycStatus === 'PENDING' ? 'Update KYC' : 'Submit KYC Documents'}
+                <button onClick={() => { setKycStep(1); setShowKycModal(true); }}
+                  className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-bold rounded-xl text-sm">
+                  {kycStatus === 'PENDING_REVIEW' || kycStatus === 'PENDING' ? 'Update KYC' : kycStatus === 'REJECTED' ? 'Resubmit KYC' : 'Start Digital KYC Wizard'}
                 </button>
               ) : (
-                <button
-                  onClick={() => setShowLoanModal(true)}
-                  disabled={availableBalance < 1000}
-                  className="px-5 py-2.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 text-slate-950 font-bold rounded-xl text-sm shadow-lg disabled:opacity-50"
-                >
+                <button onClick={() => { setLoanForm(prev => ({ ...prev, amount: Math.min(5000, availableBalance >= minLoan ? availableBalance : minLoan) })); setShowLoanModal(true); }}
+                  disabled={availableBalance < minLoan || isDelinquent}
+                  className="px-5 py-2.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 text-slate-950 font-bold rounded-xl text-sm shadow-lg disabled:opacity-50">
                   + Request Cash Loan Advance
                 </button>
               )}
             </div>
           </div>
+
+          {isDelinquent && (
+            <div className="p-4 rounded-2xl bg-rose-950/40 border border-rose-500/40 text-rose-200 text-sm">
+              <div className="font-bold text-rose-300">Account Flagged DELINQUENT — New Drawdowns Suspended</div>
+              <div className="text-xs mt-0.5">Settle all overdue installments and late penalties below to reactivate your credit line.</div>
+            </div>
+          )}
+
+          {kycStatus === 'REJECTED' && (
+            <div className="p-4 rounded-2xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-sm flex justify-between items-center gap-3">
+              <div>
+                <div className="font-bold text-amber-300">KYC Submission Rejected</div>
+                <div className="text-xs mt-0.5">Reason: {profile?.notesOrRejectionReason || 'Please upload clearer documents.'}</div>
+              </div>
+              <button onClick={() => { setKycStep(1); setShowKycModal(true); }} className="px-3 py-1.5 bg-amber-500 text-slate-950 font-bold rounded-lg text-xs shrink-0">Resubmit</button>
+            </div>
+          )}
 
           {actionMsg && (
             <div className={`p-4 rounded-xl text-sm flex items-center space-x-2 ${actionMsg.type === 'success' ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border border-rose-500/30 text-rose-300'}`}>
@@ -758,12 +1020,34 @@
             </div>
           )}
 
-          {/* Automated Due-Date Reminders & Billing Alerts */}
+          {showNotifications && (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-xl space-y-3">
+              <div className="flex justify-between items-center">
+                <h2 className="text-sm font-bold text-white uppercase">Transactional Email &amp; SMS Inbox</h2>
+                <button onClick={() => setShowNotifications(false)} className="text-xs text-slate-400">Close</button>
+              </div>
+              {notifications.length === 0 ? <p className="text-xs text-slate-400">No notifications recorded yet.</p> : (
+                <div className="space-y-2 max-h-60 overflow-y-auto">
+                  {notifications.map(n => (
+                    <div key={n.id} className="p-3 bg-slate-950 border border-slate-800 rounded-xl flex justify-between items-start gap-2 text-xs">
+                      <div>
+                        <span className="px-2 py-0.5 rounded bg-slate-800 text-emerald-300 font-mono text-[10px] mr-2">{n.channel}</span>
+                        <span className="font-bold text-white">{n.subject || n.notificationType}</span>
+                        <div className="text-slate-400 mt-1">{n.recipientAddress} • {new Date(n.createdAt).toLocaleString()}</div>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">{n.dispatchStatus}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {alerts.length > 0 && (
             <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 shadow-xl space-y-3">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-bold text-amber-300 uppercase tracking-wider">Billing Alerts & Due-Date Reminders ({alerts.length})</h2>
-                <span className="text-xs text-slate-400">Grace period: {loanConfig.gracePeriodDays} days • Late penalty: {(Number(loanConfig.dailyLatePenaltyRate || 0.005) * 100).toFixed(2)}%/day</span>
+                <h2 className="text-sm font-bold text-amber-300 uppercase tracking-wider">Billing Alerts &amp; Due-Date Reminders ({alerts.length})</h2>
+                <span className="text-xs text-slate-400">Grace period: {loanConfig.gracePeriodDays} days • Daily penalty: {(Number(loanConfig.dailyLatePenaltyRate || 0.005) * 100).toFixed(2)}%/day</span>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {alerts.map(a => {
@@ -772,24 +1056,16 @@
                   return (
                     <div key={a.installmentId} className={`p-3.5 rounded-xl border flex justify-between items-center ${a.severity === 'CRITICAL' ? 'bg-rose-950/30 border-rose-500/40' : a.severity === 'WARNING' ? 'bg-amber-950/30 border-amber-500/40' : 'bg-slate-950 border-slate-800'}`}>
                       <div>
-                        <div className={`text-xs font-bold ${a.severity === 'CRITICAL' ? 'text-rose-300' : a.severity === 'WARNING' ? 'text-amber-300' : 'text-emerald-300'}`}>
-                          {a.title}
-                        </div>
-                        <div className="text-xs text-slate-300 mt-0.5">
-                          Loan #{a.loanId} • Installment #{a.installmentNumber} • Due: {a.dueDate}
-                        </div>
+                        <div className={`text-xs font-bold ${a.severity === 'CRITICAL' ? 'text-rose-300' : a.severity === 'WARNING' ? 'text-amber-300' : 'text-emerald-300'}`}>{a.title}</div>
+                        <div className="text-xs text-slate-300 mt-0.5">Loan #{a.loanId} • Installment #{a.installmentNumber} • Due: {a.dueDate}</div>
                         <div className="text-xs font-bold text-white mt-0.5">
                           Total Due: ₱{Number(a.totalDueWithPenalty || a.baseDue).toLocaleString()}
                           {Number(a.penaltyFee) > 0 && <span className="text-rose-400 ml-1">(incl. ₱{Number(a.penaltyFee).toFixed(2)} penalty)</span>}
                         </div>
                       </div>
                       {loanObj && instObj && (
-                        <button
-                          onClick={() => { setSelectedLoan(loanObj); setSelectedInstallment(instObj); }}
-                          className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg text-xs shrink-0"
-                        >
-                          Pay Now
-                        </button>
+                        <button onClick={() => { setSelectedLoan(loanObj); setSelectedInstallment(instObj); }}
+                          className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg text-xs shrink-0">Pay Now</button>
                       )}
                     </div>
                   );
@@ -808,93 +1084,49 @@
               <span className="text-3xl font-black text-emerald-400">₱ {availableBalance.toLocaleString()}</span>
             </div>
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6">
-              <span className="text-xs uppercase text-slate-400 font-semibold block mb-1">Outstanding Drawn Balance</span>
+              <span className="text-xs uppercase text-slate-400 font-semibold block mb-1">Utilized Principal Balance</span>
               <span className="text-3xl font-black text-amber-400">₱ {drawnBalance.toLocaleString()}</span>
             </div>
           </div>
 
-          {/* Active Loans & Amortization Schedules */}
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
             <div className="flex justify-between items-center mb-6">
               <div>
-                <h2 className="text-lg font-bold text-white">My Active Loan Disbursements & Amortization</h2>
-                <p className="text-xs text-slate-400">Track binding installment schedules and settle dues online</p>
+                <h2 className="text-lg font-bold text-white">My Active Loan Disbursements &amp; Amortization</h2>
+                <p className="text-xs text-slate-400">Track binding installment schedules and settle dues via hosted checkout</p>
               </div>
               {isKycVerified && (
-                <button
-                  onClick={() => setShowLoanModal(true)}
-                  disabled={availableBalance < 1000}
-                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold disabled:opacity-50"
-                >
-                  + Draw Cash Advance
-                </button>
+                <button onClick={() => setShowLoanModal(true)} disabled={availableBalance < minLoan || isDelinquent}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold disabled:opacity-50">+ Simulate &amp; Draw Loan</button>
               )}
             </div>
 
             {loans.length === 0 ? (
               <div className="py-8 text-center border border-dashed border-slate-800 rounded-xl">
                 <p className="text-slate-400 text-sm">No cash loans drawn yet.</p>
-                {isKycVerified ? (
-                  <button onClick={() => setShowLoanModal(true)} className="mt-2 px-3 py-1.5 bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs">
-                    Request First Cash Disbursement
-                  </button>
-                ) : (
-                  <p className="text-xs text-amber-400 mt-1">Complete KYC verification above to unlock cash disbursements.</p>
-                )}
               </div>
             ) : (
               <div className="space-y-4">
                 {loans.map(loan => (
                   <div key={loan.id} className="bg-slate-950 border border-slate-800 rounded-xl p-4">
-                    <div className="flex justify-between items-center pb-3 border-b border-slate-800 mb-3">
+                    <div className="flex flex-wrap justify-between items-center pb-3 border-b border-slate-800 mb-3 gap-2">
                       <div>
-                        <span className="text-xs font-bold text-emerald-400 uppercase">Loan #{loan.id} • {loan.loanPurpose}</span>
-                        <div className="text-xs text-slate-300">Principal: ₱{loan.principalAmount?.toLocaleString()} • Total Repayment: ₱{loan.totalRepaymentAmount?.toLocaleString()}</div>
+                        <span className="text-xs font-bold text-emerald-400 uppercase">{loan.loanReferenceNo || `Loan #${loan.id}`} • {loan.loanPurpose}</span>
+                        <div className="text-xs text-slate-300">Principal: ₱{loan.principalAmount?.toLocaleString()} • Interest: ₱{loan.totalInterestAmount?.toLocaleString()} • Fee: ₱{loan.processingFee?.toLocaleString()}</div>
+                        {loan.disbursementReference && <div className="text-[11px] text-slate-500">Disbursed via {loan.disbursementChannel} • Ref: {loan.disbursementReference}</div>}
                       </div>
                       <div className="text-right flex flex-col items-end gap-1">
                         <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const rows = (loan.installments || []).map(i => `
-                                <tr>
-                                  <td style="padding:8px;border:1px solid #cbd5e1;">#${i.installmentNumber}</td>
-                                  <td style="padding:8px;border:1px solid #cbd5e1;">${i.dueDate}</td>
-                                  <td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.principalDue || 0).toLocaleString()}</td>
-                                  <td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.interestDue || 0).toLocaleString()}</td>
-                                  <td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.penaltyFee || 0).toLocaleString()}</td>
-                                  <td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.totalDue || 0).toLocaleString()}</td>
-                                  <td style="padding:8px;border:1px solid #cbd5e1;">${i.status}</td>
-                                </tr>`).join('');
-                              const win = window.open('', '_blank', 'width=850,height=700');
-                              if (!win) return;
-                              win.document.write(`<!DOCTYPE html><html><head><title>Statement of Account - Loan #${loan.id}</title></head><body style="font-family:Arial,sans-serif;padding:32px;color:#0f172a;">
-                                <h2 style="margin:0 0 4px;">Utang na Loob &mdash; Statement of Account &amp; Amortization</h2>
-                                <p style="margin:0 0 16px;color:#475569;font-size:13px;">Loan #${loan.id} &bull; Purpose: ${loan.loanPurpose || 'Cash Advance'} &bull; Status: ${loan.status}</p>
-                                <p style="font-size:13px;"><strong>Principal:</strong> PHP ${Number(loan.principalAmount || 0).toLocaleString()} &nbsp;|&nbsp; <strong>Total Repayment:</strong> PHP ${Number(loan.totalRepaymentAmount || 0).toLocaleString()} &nbsp;|&nbsp; <strong>Outstanding:</strong> PHP ${Number(loan.outstandingBalance || 0).toLocaleString()}</p>
-                                <table style="width:100%;border-collapse:collapse;font-size:12px;margin-top:16px;">
-                                  <thead><tr style="background:#f1f5f9;">
-                                    <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">#</th>
-                                    <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">Due Date</th>
-                                    <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">Principal</th>
-                                    <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">Interest</th>
-                                    <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">Penalty</th>
-                                    <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">Total Due</th>
-                                    <th style="padding:8px;border:1px solid #cbd5e1;text-align:left;">Status</th>
-                                  </tr></thead>
-                                  <tbody>${rows}</tbody>
-                                </table>
-                              </body></html>`);
-                              win.document.close();
-                              win.print();
-                            }}
-                            className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[11px] font-semibold border border-slate-700"
-                          >
-                            Print / PDF
-                          </button>
-                          <span className={`text-xs px-2 py-0.5 rounded font-bold ${loan.status === 'PAID' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-amber-500/10 text-amber-400'}`}>{loan.status}</span>
+                          <button type="button" onClick={() => {
+                            const rows = (loan.installments || []).map(i => `<tr><td style="padding:8px;border:1px solid #cbd5e1;">#${i.installmentNumber}</td><td style="padding:8px;border:1px solid #cbd5e1;">${i.dueDate}</td><td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.principalDue || 0).toLocaleString()}</td><td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.interestDue || 0).toLocaleString()}</td><td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.feeDue || 0).toLocaleString()}</td><td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.penaltyFee || 0).toLocaleString()}</td><td style="padding:8px;border:1px solid #cbd5e1;">PHP ${Number(i.totalDue || 0).toLocaleString()}</td><td style="padding:8px;border:1px solid #cbd5e1;">${i.status}</td></tr>`).join('');
+                            const win = window.open('', '_blank', 'width=850,height=700');
+                            if (!win) return;
+                            win.document.write(`<!DOCTYPE html><html><head><title>Statement of Account</title></head><body style="font-family:Arial,sans-serif;padding:32px;color:#0f172a;"><h2>Utang na Loob &mdash; Statement of Account</h2><p style="font-size:13px;">${loan.loanReferenceNo || `Loan #${loan.id}`} &bull; Principal: PHP ${Number(loan.principalAmount || 0).toLocaleString()} &bull; Outstanding: PHP ${Number(loan.outstandingBalance || 0).toLocaleString()}</p><table style="width:100%;border-collapse:collapse;font-size:12px;"><thead><tr style="background:#f1f5f9;"><th style="padding:8px;border:1px solid #cbd5e1;">#</th><th style="padding:8px;border:1px solid #cbd5e1;">Due Date</th><th style="padding:8px;border:1px solid #cbd5e1;">Principal</th><th style="padding:8px;border:1px solid #cbd5e1;">Interest</th><th style="padding:8px;border:1px solid #cbd5e1;">Fee</th><th style="padding:8px;border:1px solid #cbd5e1;">Penalty</th><th style="padding:8px;border:1px solid #cbd5e1;">Total Due</th><th style="padding:8px;border:1px solid #cbd5e1;">Status</th></tr></thead><tbody>${rows}</tbody></table></body></html>`);
+                            win.document.close(); win.print();
+                          }} className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[11px] font-semibold border border-slate-700">Print / PDF</button>
+                          <span className={`text-xs px-2 py-0.5 rounded font-bold ${loan.status === 'PAID' ? 'bg-emerald-500/10 text-emerald-400' : loan.status === 'OVERDUE' ? 'bg-rose-500/10 text-rose-400' : 'bg-amber-500/10 text-amber-400'}`}>{loan.status}</span>
                         </div>
-                        <div className="text-xs text-slate-400 mt-0.5">Remaining: ₱{loan.outstandingBalance?.toLocaleString()}</div>
+                        <div className="text-xs text-slate-400">Remaining: ₱{loan.outstandingBalance?.toLocaleString()}</div>
                       </div>
                     </div>
 
@@ -902,14 +1134,9 @@
                       <table className="w-full text-left text-xs text-slate-300">
                         <thead className="bg-slate-900 text-slate-400 uppercase">
                           <tr>
-                            <th className="p-2">#</th>
-                            <th className="p-2">Due Date</th>
-                            <th className="p-2">Principal</th>
-                            <th className="p-2">Interest</th>
-                            <th className="p-2">Penalty</th>
-                            <th className="p-2">Total Due</th>
-                            <th className="p-2">Status</th>
-                            <th className="p-2 text-right">Repayment</th>
+                            <th className="p-2">#</th><th className="p-2">Due Date</th><th className="p-2">Principal</th>
+                            <th className="p-2">Interest</th><th className="p-2">Fee</th><th className="p-2">Penalty</th>
+                            <th className="p-2">Total Due</th><th className="p-2">Status</th><th className="p-2 text-right">Checkout</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800">
@@ -917,28 +1144,24 @@
                             const penalty = Number(inst.penaltyFee || 0);
                             const fullDue = Number(inst.totalDue || 0) + penalty;
                             return (
-                            <tr key={inst.id} className="hover:bg-slate-900/40">
-                              <td className="p-2 font-bold">{inst.installmentNumber}</td>
-                              <td className="p-2">{inst.dueDate}</td>
-                              <td className="p-2">₱{inst.principalDue?.toLocaleString()}</td>
-                              <td className="p-2">₱{inst.interestDue?.toLocaleString()}</td>
-                              <td className="p-2">{penalty > 0 ? <span className="text-rose-400 font-semibold">₱{penalty.toFixed(2)}</span> : '—'}</td>
-                              <td className="p-2 font-bold text-white">₱{fullDue.toLocaleString()}</td>
-                              <td className="p-2"><span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${inst.status === 'PAID' ? 'bg-emerald-500/10 text-emerald-400' : inst.status === 'OVERDUE' ? 'bg-rose-500/10 text-rose-400' : 'bg-amber-500/10 text-amber-400'}`}>{inst.status}</span></td>
-                              <td className="p-2 text-right">
-                                {inst.status !== 'PAID' ? (
-                                  <button
-                                    onClick={() => { setSelectedLoan(loan); setSelectedInstallment(inst); }}
-                                    className="px-2.5 py-1 bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-bold rounded text-xs"
-                                  >
-                                    Pay Online
-                                  </button>
-                                ) : (
-                                  <span className="text-slate-500 text-[11px]">Paid</span>
-                                )}
-                              </td>
-                            </tr>
-                          );})}
+                              <tr key={inst.id} className="hover:bg-slate-900/40">
+                                <td className="p-2 font-bold">{inst.installmentNumber}</td>
+                                <td className="p-2">{inst.dueDate}</td>
+                                <td className="p-2">₱{inst.principalDue?.toLocaleString()}</td>
+                                <td className="p-2">₱{inst.interestDue?.toLocaleString()}</td>
+                                <td className="p-2">₱{Number(inst.feeDue || 0).toLocaleString()}</td>
+                                <td className="p-2">{penalty > 0 ? <span className="text-rose-400 font-semibold">₱{penalty.toFixed(2)}</span> : '—'}</td>
+                                <td className="p-2 font-bold text-white">₱{fullDue.toLocaleString()}</td>
+                                <td className="p-2"><span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${inst.status === 'PAID' ? 'bg-emerald-500/10 text-emerald-400' : inst.status === 'OVERDUE' ? 'bg-rose-500/10 text-rose-400' : 'bg-amber-500/10 text-amber-400'}`}>{inst.status}</span></td>
+                                <td className="p-2 text-right">
+                                  {inst.status !== 'PAID' ? (
+                                    <button onClick={() => { setSelectedLoan(loan); setSelectedInstallment(inst); }}
+                                      className="px-2.5 py-1 bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-bold rounded text-xs">Pay Online</button>
+                                  ) : <span className="text-slate-500 text-[11px]">Paid</span>}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -948,104 +1171,126 @@
             )}
           </div>
 
-          {/* Payment Ledger */}
           {payments.length > 0 && (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
-              <h2 className="text-lg font-bold text-white mb-4">Repayment History & Settlement Ledger</h2>
+              <h2 className="text-lg font-bold text-white mb-4">Repayment History &amp; Credit Replenishment Ledger</h2>
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs text-slate-300">
                   <thead className="bg-slate-950 text-slate-400 uppercase">
-                    <tr>
-                      <th className="p-2.5">Date</th>
-                      <th className="p-2.5">Reference Number</th>
-                      <th className="p-2.5">Payment Method</th>
-                      <th className="p-2.5">Amount Settled</th>
-                      <th className="p-2.5">Revolving Impact</th>
-                    </tr>
+                    <tr><th className="p-2.5">Date</th><th className="p-2.5">Reference</th><th className="p-2.5">Method</th><th className="p-2.5">Gross Paid</th><th className="p-2.5">Principal Credited</th></tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800">
-                    {payments.map(p => (
-                      <tr key={p.id}>
-                        <td className="p-2.5">{new Date(p.paidAt).toLocaleDateString()}</td>
-                        <td className="p-2.5 font-mono text-emerald-400">{p.transactionReference}</td>
-                        <td className="p-2.5 font-semibold">{p.paymentMethod}</td>
-                        <td className="p-2.5 font-bold text-white">₱{p.amount?.toLocaleString()}</td>
-                        <td className="p-2.5 text-emerald-400 font-medium">+₱{p.amount?.toLocaleString()} Limit Restored</td>
-                      </tr>
-                    ))}
+                    {payments.map(p => {
+                      const credited = p.principalCredited && Number(p.principalCredited) > 0 ? p.principalCredited : p.amount;
+                      return (
+                        <tr key={p.id}>
+                          <td className="p-2.5">{new Date(p.paidAt).toLocaleDateString()}</td>
+                          <td className="p-2.5 font-mono text-emerald-400">{p.transactionReference}</td>
+                          <td className="p-2.5 font-semibold">{p.paymentMethod}</td>
+                          <td className="p-2.5 font-bold text-white">₱{Number(p.amount).toLocaleString()}</td>
+                          <td className="p-2.5 text-emerald-400 font-medium">+₱{Number(credited).toLocaleString()} Restored</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             </div>
           )}
 
-          {/* Loan Request Modal */}
+          {/* Interactive Loan Simulator & Disbursement Modal */}
           {showLoanModal && (
-            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-lg w-full p-6 shadow-2xl">
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-3xl w-full p-6 shadow-2xl my-8">
                 <div className="flex justify-between items-center mb-4">
-                  <h3 className="text-lg font-bold text-white">Request Cash Advance</h3>
+                  <div>
+                    <h3 className="text-lg font-bold text-white">Interactive Loan Simulator &amp; Disbursement</h3>
+                    <p className="text-xs text-slate-400">Preview your itemized amortization schedule before submitting</p>
+                  </div>
                   <button onClick={() => setShowLoanModal(false)} className="text-slate-400 hover:text-white font-bold">✕</button>
                 </div>
-
                 <form onSubmit={handleLoanSubmit} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Disbursement Amount (₱) *</label>
-                    <input
-                      type="number" required min="1000" max={availableBalance} step="500" value={loanForm.amount}
-                      onChange={(e) => setLoanForm({ ...loanForm, amount: parseFloat(e.target.value) || 0 })}
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                    />
-                    <span className="text-xs text-slate-400 mt-1 block">Available Limit: ₱{availableBalance.toLocaleString()}</span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Amount (₱) *</label>
+                      <input type="number" required min={minLoan} max={availableBalance} step="500" value={loanForm.amount}
+                        onChange={(e) => setLoanForm({ ...loanForm, amount: parseFloat(e.target.value) || 0 })}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                    </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Duration</label>
-                      <select
-                        value={loanForm.installmentTermMonths}
+                      <select value={loanForm.installmentTermMonths}
                         onChange={(e) => setLoanForm({ ...loanForm, installmentTermMonths: Number(e.target.value) })}
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                      >
-                        <option value={1}>1 Month</option>
-                        <option value={2}>2 Months</option>
-                        <option value={3}>3 Months</option>
-                        <option value={6}>6 Months</option>
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm">
+                        <option value={1}>1 Month</option><option value={2}>2 Months</option>
+                        <option value={3}>3 Months</option><option value={4}>4 Months</option><option value={6}>6 Months</option>
                       </select>
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Frequency</label>
-                      <select
-                        value={loanForm.repaymentFrequency}
+                      <select value={loanForm.repaymentFrequency}
                         onChange={(e) => setLoanForm({ ...loanForm, repaymentFrequency: e.target.value })}
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                      >
-                        <option value="BI_WEEKLY">Bi-Weekly (15 days)</option>
-                        <option value="MONTHLY">Monthly</option>
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm">
+                        <option value="BI_WEEKLY">Bi-Weekly (15d)</option><option value="MONTHLY">Monthly</option>
                       </select>
                     </div>
                   </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Loan Purpose</label>
-                    <input
-                      type="text" value={loanForm.loanPurpose}
-                      onChange={(e) => setLoanForm({ ...loanForm, loanPurpose: e.target.value })}
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Disbursement Channel</label>
+                      <select value={loanForm.disbursementChannel}
+                        onChange={(e) => setLoanForm({ ...loanForm, disbursementChannel: e.target.value })}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm">
+                        <option value="GCASH">GCash</option><option value="MAYA">Maya</option><option value="BANK_TRANSFER">Bank Transfer</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Account / Mobile</label>
+                      <input type="text" value={loanForm.disbursementAccount}
+                        onChange={(e) => setLoanForm({ ...loanForm, disbursementAccount: e.target.value })}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Purpose</label>
+                      <input type="text" value={loanForm.loanPurpose}
+                        onChange={(e) => setLoanForm({ ...loanForm, loanPurpose: e.target.value })}
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                    </div>
                   </div>
 
-                  <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1 text-xs">
-                    <div className="flex justify-between text-slate-400"><span>Interest ({(monthlyRate * 100).toFixed(2)}% / mo):</span><span>₱{reqInterest.toFixed(2)}</span></div>
-                    <div className="flex justify-between text-slate-400"><span>Processing Fee:</span><span>₱{reqFee.toFixed(2)}</span></div>
-                    <div className="flex justify-between font-bold text-white pt-1 border-t border-slate-800"><span>Total Repayment:</span><span className="text-emerald-400">₱{reqTotal.toFixed(2)}</span></div>
-                    <div className="flex justify-between font-bold text-emerald-400"><span>Due per Installment ({reqCount}x):</span><span>₱{(reqTotal / reqCount).toFixed(2)}</span></div>
-                  </div>
+                  {simulation ? (
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2">
+                      <div className="grid grid-cols-4 gap-2 text-xs border-b border-slate-800 pb-2">
+                        <div><span className="text-slate-400 block">Principal</span><strong>₱{Number(simulation.principalAmount).toLocaleString()}</strong></div>
+                        <div><span className="text-slate-400 block">Interest</span><strong>₱{Number(simulation.totalInterestAmount).toLocaleString()}</strong></div>
+                        <div><span className="text-slate-400 block">Fee</span><strong>₱{Number(simulation.processingFee).toLocaleString()}</strong></div>
+                        <div><span className="text-slate-400 block">Total</span><strong className="text-emerald-400">₱{Number(simulation.totalRepaymentAmount).toLocaleString()}</strong></div>
+                      </div>
+                      <div className="max-h-44 overflow-y-auto">
+                        <table className="w-full text-left text-[11px] text-slate-300">
+                          <thead className="bg-slate-900 text-slate-400">
+                            <tr><th className="p-1.5">#</th><th className="p-1.5">Due</th><th className="p-1.5">Principal</th><th className="p-1.5">Interest</th><th className="p-1.5">Fee</th><th className="p-1.5">Total Due</th><th className="p-1.5">Declining</th></tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800">
+                            {simulation.schedule?.map(r => (
+                              <tr key={r.installmentNumber}>
+                                <td className="p-1.5 font-bold">{r.installmentNumber}</td><td className="p-1.5">{r.dueDate}</td>
+                                <td className="p-1.5">₱{Number(r.principalDue).toFixed(2)}</td><td className="p-1.5">₱{Number(r.interestDue).toFixed(2)}</td>
+                                <td className="p-1.5">₱{Number(r.feeDue).toFixed(2)}</td><td className="p-1.5 font-bold text-emerald-400">₱{Number(r.totalDue).toFixed(2)}</td>
+                                <td className="p-1.5 text-slate-400">₱{Number(r.remainingPrincipalBalance).toFixed(2)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ) : <div className="p-3 bg-slate-950 rounded-xl text-xs text-slate-400 text-center">{simulating ? 'Simulating...' : `Enter at least ₱${minLoan} to preview schedule.`}</div>}
 
                   <div className="flex justify-end space-x-2 pt-2">
                     <button type="button" onClick={() => setShowLoanModal(false)} className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs">Cancel</button>
-                    <button type="submit" disabled={submittingLoan || reqAmount > availableBalance || reqAmount < minLoan} className="px-4 py-2 bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs shadow">
-                      {submittingLoan ? 'Processing...' : 'Confirm Loan Disbursement'}
+                    <button type="submit" disabled={submittingLoan || Number(loanForm.amount) > availableBalance || Number(loanForm.amount) < minLoan}
+                      className="px-4 py-2 bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs shadow disabled:opacity-50">
+                      {submittingLoan ? 'Processing...' : 'Confirm & Disburse'}
                     </button>
                   </div>
                 </form>
@@ -1053,94 +1298,140 @@
             </div>
           )}
 
-          {/* Repayment Modal */}
+          {/* Hosted Checkout Launcher Modal */}
           {selectedInstallment && selectedLoan && (
             <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-6 shadow-2xl">
                 <div className="flex justify-between items-center mb-4">
-                  <h3 className="text-lg font-bold text-white">Online Digital Repayment</h3>
+                  <h3 className="text-lg font-bold text-white">Create Digital Checkout Session</h3>
                   <button onClick={() => { setSelectedInstallment(null); setSelectedLoan(null); }} className="text-slate-400 hover:text-white font-bold">✕</button>
                 </div>
-                <p className="text-xs text-slate-400 mb-3">Installment #{selectedInstallment.installmentNumber} • Loan #{selectedLoan.id}</p>
-
-                <form onSubmit={handlePayInstallment} className="space-y-4">
+                <p className="text-xs text-slate-400 mb-3">Installment #{selectedInstallment.installmentNumber} • {selectedLoan.loanReferenceNo || `Loan #${selectedLoan.id}`}</p>
+                <form onSubmit={handleStartHostedCheckout} className="space-y-4">
                   <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl text-center">
-                    <span className="text-xs text-slate-400 block mb-1">Total Due {Number(selectedInstallment.penaltyFee || 0) > 0 ? '(Incl. Late Penalty)' : ''}</span>
-                    <span className="text-2xl font-black text-emerald-400">₱{(Number(selectedInstallment.totalDue || 0) + Number(selectedInstallment.penaltyFee || 0)).toFixed(2)}</span>
+                    <span className="text-xs text-slate-400 block mb-1">Total Due {Number(selectedInstallment.penaltyFee || 0) > 0 ? '(Incl. Penalty)' : ''}</span>
+                    <span className="text-2xl font-black text-emerald-400">₱{(Number(selectedInstallment.totalDue || 0) + Number(selectedInstallment.penaltyFee || 0) - Number(selectedInstallment.amountPaid || 0)).toFixed(2)}</span>
                   </div>
-
                   <div className="grid grid-cols-3 gap-2">
                     {['GCASH', 'MAYA', 'BANK_CARD'].map(m => (
-                      <button
-                        key={m} type="button" onClick={() => setPayMethod(m)}
-                        className={`p-2 rounded-lg border text-xs font-bold ${payMethod === m ? 'bg-emerald-500/10 border-emerald-500 text-emerald-400' : 'bg-slate-950 border-slate-800 text-slate-400'}`}
-                      >
+                      <button key={m} type="button" onClick={() => setPayMethod(m)}
+                        className={`p-2 rounded-lg border text-xs font-bold ${payMethod === m ? 'bg-emerald-500/10 border-emerald-500 text-emerald-400' : 'bg-slate-950 border-slate-800 text-slate-400'}`}>
                         {m === 'GCASH' ? 'GCash' : m === 'MAYA' ? 'Maya' : 'Card'}
                       </button>
                     ))}
                   </div>
-
                   <button type="submit" disabled={submittingPay} className="w-full py-3 bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 font-bold rounded-xl text-xs shadow">
-                    {submittingPay ? 'Processing...' : `Confirm Payment of ₱${(Number(selectedInstallment.totalDue || 0) + Number(selectedInstallment.penaltyFee || 0)).toFixed(2)}`}
+                    {submittingPay ? 'Creating Checkout Session...' : 'Proceed to Hosted Checkout →'}
                   </button>
                 </form>
               </div>
             </div>
           )}
 
-          {/* KYC Modal */}
+          {/* Multi-Step KYC Wizard Modal */}
           {showKycModal && (
-            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-lg w-full p-6 shadow-2xl">
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-xl w-full p-6 shadow-2xl my-8">
                 <div className="flex justify-between items-center mb-4">
-                  <h3 className="text-lg font-bold text-white">Submit KYC Verification Documents</h3>
+                  <div>
+                    <h3 className="text-lg font-bold text-white">Digital KYC Verification Wizard</h3>
+                    <p className="text-xs text-slate-400">Step {kycStep} of 3</p>
+                  </div>
                   <button onClick={() => setShowKycModal(false)} className="text-slate-400 hover:text-white font-bold">✕</button>
                 </div>
-
                 <form onSubmit={handleKycSubmit} className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">ID Type *</label>
-                    <select
-                      value={kycForm.idType} onChange={(e) => setKycForm({ ...kycForm, idType: e.target.value })}
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                    >
-                      <option value="UMID">Unified Multi-Purpose ID (UMID)</option>
-                      <option value="SSS">Social Security System (SSS)</option>
-                      <option value="DRIVERS_LICENSE">Driver's License (LTO)</option>
-                      <option value="PASSPORT">Passport (DFA)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">ID Number *</label>
-                    <input
-                      type="text" required value={kycForm.idNumber} onChange={(e) => setKycForm({ ...kycForm, idNumber: e.target.value })}
-                      placeholder="e.g. CRN-0111-2345678-9"
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Proof of Income Type *</label>
-                    <select
-                      value={kycForm.proofOfIncomeType} onChange={(e) => setKycForm({ ...kycForm, proofOfIncomeType: e.target.value })}
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                    >
-                      <option value="PAYSLIP">Latest 3 Months Payslip</option>
-                      <option value="CERTIFICATE_OF_EMPLOYMENT">Certificate of Employment (COE)</option>
-                      <option value="ITR">Income Tax Return (BIR Form 2316)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Declared Monthly Income (₱) *</label>
-                    <input
-                      type="number" required min="1000" step="500" value={kycForm.monthlyIncome}
-                      onChange={(e) => setKycForm({ ...kycForm, monthlyIncome: parseFloat(e.target.value) || 0 })}
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
-                    />
-                  </div>
-                  <div className="flex justify-end space-x-2 pt-2">
-                    <button type="button" onClick={() => setShowKycModal(false)} className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs">Cancel</button>
-                    <button type="submit" className="px-4 py-2 bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs shadow">Submit to Underwriter</button>
-                  </div>
+                  {kycStep === 1 && (
+                    <>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Phone *</label>
+                          <input type="text" required value={kycForm.phoneNumber} onChange={(e) => setKycForm({ ...kycForm, phoneNumber: e.target.value })}
+                            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Birth Date *</label>
+                          <input type="date" required value={kycForm.dateOfBirth} onChange={(e) => setKycForm({ ...kycForm, dateOfBirth: e.target.value })}
+                            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Address *</label>
+                        <input type="text" required value={kycForm.address} onChange={(e) => setKycForm({ ...kycForm, address: e.target.value })}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                      </div>
+                      <div className="flex justify-end gap-2 pt-2">
+                        <button type="button" onClick={() => setShowKycModal(false)} className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs">Cancel</button>
+                        <button type="button" onClick={() => setKycStep(2)} className="px-4 py-2 bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs">Next →</button>
+                      </div>
+                    </>
+                  )}
+                  {kycStep === 2 && (
+                    <>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Employment Tier *</label>
+                        <select value={kycForm.employmentStatus} onChange={(e) => setKycForm({ ...kycForm, employmentStatus: e.target.value })}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm">
+                          <option value="EMPLOYED">Standard Employed (1.0x)</option>
+                          <option value="GOVERNMENT_MULTINATIONAL">Government / Multinational (1.2x)</option>
+                          <option value="SELF_EMPLOYED">Self-Employed (0.8x)</option>
+                          <option value="FREELANCER">Freelancer (0.8x)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Declared Monthly Income (₱) *</label>
+                        <input type="number" required min="1000" step="500" value={kycForm.monthlyIncome} onChange={(e) => setKycForm({ ...kycForm, monthlyIncome: parseFloat(e.target.value) || 0 })}
+                          className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                      </div>
+                      <div className="flex justify-between pt-2">
+                        <button type="button" onClick={() => setKycStep(1)} className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs">← Back</button>
+                        <button type="button" onClick={() => setKycStep(3)} className="px-4 py-2 bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs">Next →</button>
+                      </div>
+                    </>
+                  )}
+                  {kycStep === 3 && (
+                    <>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">ID Type *</label>
+                          <select value={kycForm.idType} onChange={(e) => setKycForm({ ...kycForm, idType: e.target.value })}
+                            className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm">
+                            <option value="UMID">UMID</option><option value="SSS">SSS</option>
+                            <option value="DRIVERS_LICENSE">Driver&apos;s License</option><option value="PASSPORT">Passport</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">ID Number *</label>
+                          <input type="text" required value={kycForm.idNumber} onChange={(e) => setKycForm({ ...kycForm, idNumber: e.target.value })}
+                            placeholder="e.g. CRN-0111-2345678-9" className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                        </div>
+                      </div>
+                      <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+                        <label className="block text-xs font-semibold text-emerald-400 uppercase">Upload Gov&apos;t ID (JPEG/PNG/PDF, max 5MB) *</label>
+                        <input type="file" accept=".jpg,.jpeg,.png,.pdf" onChange={(e) => handleFileUpload(e.target.files?.[0], 'ID_DOCUMENT')} className="text-xs text-slate-300 w-full" />
+                        {uploadingIdDoc && <span className="text-xs text-amber-300 block">Uploading...</span>}
+                        {kycForm.idDocumentUrl && <SecureDocumentViewer url={kycForm.idDocumentUrl} label="ID" className="w-full h-24" />}
+                      </div>
+                      <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+                        <div className="flex justify-between items-center">
+                          <label className="block text-xs font-semibold text-blue-400 uppercase">Upload Proof of Income *</label>
+                          <select value={kycForm.proofOfIncomeType} onChange={(e) => setKycForm({ ...kycForm, proofOfIncomeType: e.target.value })}
+                            className="px-2 py-1 bg-slate-900 border border-slate-700 rounded text-xs text-white">
+                            <option value="PAYSLIP">Payslip</option><option value="CERTIFICATE_OF_EMPLOYMENT">COE</option><option value="ITR">ITR</option>
+                          </select>
+                        </div>
+                        <input type="file" accept=".jpg,.jpeg,.png,.pdf" onChange={(e) => handleFileUpload(e.target.files?.[0], 'INCOME_PROOF')} className="text-xs text-slate-300 w-full" />
+                        {uploadingIncomeDoc && <span className="text-xs text-amber-300 block">Uploading...</span>}
+                        {kycForm.proofOfIncomeUrl && <SecureDocumentViewer url={kycForm.proofOfIncomeUrl} label="Income Proof" className="w-full h-24" />}
+                      </div>
+                      <div className="flex justify-between pt-2">
+                        <button type="button" onClick={() => setKycStep(2)} className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs">← Back</button>
+                        <button type="submit" disabled={submittingKyc || uploadingIdDoc || uploadingIncomeDoc || !kycForm.idDocumentUrl || !kycForm.proofOfIncomeUrl}
+                          className="px-4 py-2 bg-emerald-500 text-slate-950 font-bold rounded-lg text-xs shadow disabled:opacity-50">
+                          {submittingKyc ? 'Submitting...' : 'Submit to Underwriter'}
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </form>
               </div>
             </div>
@@ -1149,29 +1440,52 @@
       );
     }
 
+    function computeAppendixALimit(monthlyIncome, employmentStatus) {
+      const inc = Number(monthlyIncome) || 0;
+      let mu = 1.0;
+      const emp = (employmentStatus || '').toUpperCase();
+      if (emp.includes('GOV') || emp.includes('MULTINATIONAL')) mu = 1.2;
+      else if (emp.includes('SELF') || emp.includes('FREELANCE')) mu = 0.8;
+      const raw = inc * 0.30 * mu;
+      return Math.max(Math.min(Math.round(raw / 500) * 500, 50000), 2000);
+    }
+
+    const REJECTION_PRESETS = [
+      'Blurry or unreadable government ID image',
+      'Expired or invalid government ID submitted',
+      'Declared monthly income does not match uploaded proof of income',
+      'Missing or incomplete proof of income document'
+    ];
+
     // Underwriter Dashboard View
     function UnderwriterDashboardView() {
       const [activeTab, setActiveTab] = useState('queue');
       const [queue, setQueue] = useState([]);
+      const [borrowers, setBorrowers] = useState([]);
       const [delinquencies, setDelinquencies] = useState([]);
       const [penaltyLogs, setPenaltyLogs] = useState([]);
       const [loading, setLoading] = useState(true);
       const [msg, setMsg] = useState(null);
       const [inspectTarget, setInspectTarget] = useState(null);
+      const [verifiedIncomeInput, setVerifiedIncomeInput] = useState(0);
       const [customLimit, setCustomLimit] = useState(0);
       const [reviewNotes, setReviewNotes] = useState('');
       const [rejectTarget, setRejectTarget] = useState(null);
       const [rejectReason, setRejectReason] = useState('');
+      const [overrideTarget, setOverrideTarget] = useState(null);
+      const [overrideForm, setOverrideForm] = useState({ newCreditLimit: '', justification: '' });
       const [submitting, setSubmitting] = useState(false);
 
       const loadAll = async () => {
         try {
-          const [q, d, pl] = await Promise.all([
+          const [q, b, d, pl] = await Promise.all([
             underwriterApi.getQueue(),
+            underwriterApi.getVerifiedBorrowers().catch(() => []),
             underwriterApi.getDelinquencies().catch(() => []),
             underwriterApi.getPenaltyLogs().catch(() => [])
           ]);
           setQueue(Array.isArray(q) ? q : []);
+          setBorrowers(Array.isArray(b) ? b : []);
           setDelinquencies(Array.isArray(d) ? d : []);
           setPenaltyLogs(Array.isArray(pl) ? pl : []);
         } catch (e) {
@@ -1184,27 +1498,28 @@
       useEffect(() => { loadAll(); }, []);
 
       const openInspect = (applicant) => {
-        const recLimit = Math.min(Math.round((applicant.monthlyIncome || 25000) * 0.40 / 500) * 500, 50000);
+        const recLimit = applicant.recommendedCreditLimit || computeAppendixALimit(applicant.monthlyIncome, applicant.employmentStatus);
         setInspectTarget(applicant);
+        setVerifiedIncomeInput(applicant.monthlyIncome || 0);
         setCustomLimit(recLimit);
         setReviewNotes('Verified government ID and income documentation.');
         setMsg(null);
       };
 
-      const handleApprove = async (applicant, limitOverride, notesOverride) => {
+      const handleApprove = async (applicant, limitOverride, notesOverride, verifiedIncOverride) => {
         setSubmitting(true);
         setMsg(null);
         try {
           const recLimit = limitOverride !== undefined
             ? Number(limitOverride)
-            : Math.min(Math.round((applicant.monthlyIncome || 25000) * 0.40 / 500) * 500, 50000);
+            : (applicant.recommendedCreditLimit || computeAppendixALimit(applicant.monthlyIncome, applicant.employmentStatus));
           const res = await underwriterApi.reviewApplicant(applicant.id, {
             decision: 'VERIFIED',
-            verifiedMonthlyIncome: applicant.monthlyIncome,
+            verifiedMonthlyIncome: verifiedIncOverride !== undefined ? Number(verifiedIncOverride) : applicant.monthlyIncome,
             approvedCreditLimit: recLimit,
             notesOrRejectionReason: notesOverride || 'Approved by Underwriter — revolving credit limit assigned.'
           });
-          setMsg({ type: 'success', text: `✓ ${res.message || 'Application approved. Credit limit of ₱' + recLimit.toLocaleString() + ' assigned.'}` });
+          setMsg({ type: 'success', text: `✓ ${res.message || 'Application approved.'}` });
           setInspectTarget(null);
           loadAll();
         } catch (e) {
@@ -1238,15 +1553,42 @@
         }
       };
 
+      const handleOverrideSubmit = async (e) => {
+        e.preventDefault();
+        if (!overrideTarget) return;
+        setSubmitting(true);
+        setMsg(null);
+        try {
+          const res = await underwriterApi.overrideCreditLimit(overrideTarget.id, {
+            newCreditLimit: Number(overrideForm.newCreditLimit),
+            justification: overrideForm.justification
+          });
+          setMsg({ type: 'success', text: res.message });
+          setOverrideTarget(null);
+          loadAll();
+        } catch (e) {
+          setMsg({ type: 'error', text: e.message });
+        } finally {
+          setSubmitting(false);
+        }
+      };
+
       const handleRunDelinquencyCheck = async () => {
         setMsg(null);
         try {
           const res = await underwriterApi.runDelinquencyCheck();
-          setMsg({
-            type: 'success',
-            text: `Delinquency scan complete: ${res.markedOverdue} newly overdue, ${res.penaltiesApplied} penalty updates applied (Grace: ${res.gracePeriodDays}d).`
-          });
+          setMsg({ type: 'success', text: `Delinquency scan complete: ${res.markedOverdue} newly overdue, ${res.penaltiesApplied} penalty updates applied.` });
           loadAll();
+        } catch (e) {
+          setMsg({ type: 'error', text: e.message });
+        }
+      };
+
+      const handleDispatchReminders = async () => {
+        setMsg(null);
+        try {
+          const res = await underwriterApi.dispatchReminders();
+          setMsg({ type: 'success', text: `Due-date reminder job executed (${res.remindersDispatched || 0} live emails sent; sandbox logs saved).` });
         } catch (e) {
           setMsg({ type: 'error', text: e.message });
         }
@@ -1256,8 +1598,8 @@
         <div className="max-w-7xl mx-auto px-4 py-8 space-y-6">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 shadow-xl">
             <div>
-              <h1 className="text-2xl font-extrabold text-white">Underwriting & Credit Risk Console</h1>
-              <p className="text-slate-400 text-sm">Inspect KYC documents, adjust credit limits, and monitor delinquent accounts</p>
+              <h1 className="text-2xl font-extrabold text-white">Underwriting &amp; Credit Risk Console</h1>
+              <p className="text-slate-400 text-sm">Chronological KYC vetting, Appendix A scoring &amp; overrides, and delinquent account audits</p>
             </div>
             <div className="flex gap-3">
               <div className="px-4 py-2 bg-slate-950 border border-slate-800 rounded-xl text-center">
@@ -1271,18 +1613,18 @@
             </div>
           </div>
 
-          <div className="flex space-x-2 border-b border-slate-800">
-            <button
-              onClick={() => setActiveTab('queue')}
-              className={`px-5 py-3 text-sm font-semibold border-b-2 transition ${activeTab === 'queue' ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
-            >
+          <div className="flex flex-wrap gap-2 border-b border-slate-800">
+            <button onClick={() => setActiveTab('queue')}
+              className={`px-4 py-3 text-sm font-semibold border-b-2 transition ${activeTab === 'queue' ? 'border-emerald-500 text-emerald-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}>
               Pending KYC Queue ({queue.length})
             </button>
-            <button
-              onClick={() => setActiveTab('delinquencies')}
-              className={`px-5 py-3 text-sm font-semibold border-b-2 transition ${activeTab === 'delinquencies' ? 'border-rose-500 text-rose-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}
-            >
-              Delinquent Accounts & Penalty Logs ({delinquencies.length})
+            <button onClick={() => setActiveTab('borrowers')}
+              className={`px-4 py-3 text-sm font-semibold border-b-2 transition ${activeTab === 'borrowers' ? 'border-blue-500 text-blue-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}>
+              Verified Borrowers &amp; Limits ({borrowers.length})
+            </button>
+            <button onClick={() => setActiveTab('delinquencies')}
+              className={`px-4 py-3 text-sm font-semibold border-b-2 transition ${activeTab === 'delinquencies' ? 'border-rose-500 text-rose-400' : 'border-transparent text-slate-400 hover:text-slate-200'}`}>
+              Delinquent Accounts &amp; Penalty Logs ({delinquencies.length})
             </button>
           </div>
 
@@ -1294,8 +1636,8 @@
 
           {activeTab === 'queue' && (
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
-              <h2 className="text-lg font-bold text-white mb-1">Pending KYC Applications</h2>
-              <p className="text-xs text-slate-400 mb-4">Inspect submitted ID & proof of income, adjust recommended limit, or reject with reason</p>
+              <h2 className="text-lg font-bold text-white mb-1">Pending KYC Applications (Chronological FIFO)</h2>
+              <p className="text-xs text-slate-400 mb-4">Inspect submitted ID &amp; proof of income side-by-side, adjust recommended limit, or reject with itemized reason</p>
               {loading ? <div className="py-8 text-center text-slate-400">Loading queue...</div> : queue.length === 0 ? (
                 <div className="py-8 text-center border border-dashed border-slate-800 rounded-xl text-slate-400">
                   <div className="text-2xl mb-2">✓</div>
@@ -1306,43 +1648,26 @@
                   <table className="w-full text-left text-sm text-slate-300">
                     <thead className="bg-slate-950 text-xs uppercase text-slate-400">
                       <tr>
-                        <th className="p-3">Applicant</th>
-                        <th className="p-3">Monthly Income</th>
-                        <th className="p-3">Gov't ID</th>
-                        <th className="p-3">Income Proof</th>
-                        <th className="p-3">Rec. Limit (40%)</th>
-                        <th className="p-3 text-right">Actions</th>
+                        <th className="p-3">Applicant</th><th className="p-3">Monthly Income</th>
+                        <th className="p-3">Gov&apos;t ID</th><th className="p-3">Income Proof</th>
+                        <th className="p-3">Appendix A Score</th><th className="p-3 text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800">
                       {queue.map(a => {
-                        const recLimit = Math.min(Math.round((a.monthlyIncome || 25000) * 0.40 / 500) * 500, 50000);
+                        const recLimit = a.recommendedCreditLimit || computeAppendixALimit(a.monthlyIncome, a.employmentStatus);
                         return (
                           <tr key={a.id} className="hover:bg-slate-800/40">
                             <td className="p-3 font-semibold text-white">{a.firstName} {a.lastName} <div className="text-xs font-normal text-slate-400">{a.email}</div></td>
                             <td className="p-3 text-emerald-400 font-bold">₱ {(a.monthlyIncome || 0).toLocaleString()}</td>
                             <td className="p-3 text-slate-200">{a.idType || '—'} <div className="font-mono text-xs text-slate-400">{a.idNumber || '—'}</div></td>
                             <td className="p-3 text-xs text-slate-300">{a.proofOfIncomeType || '—'}</td>
-                            <td className="p-3 font-bold text-white">₱ {recLimit.toLocaleString()}</td>
+                            <td className="p-3 font-bold text-white">₱ {Number(recLimit).toLocaleString()}</td>
                             <td className="p-3 text-right space-x-2 whitespace-nowrap">
-                              <button
-                                onClick={() => openInspect(a)}
-                                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold"
-                              >
-                                Inspect Docs
-                              </button>
-                              <button
-                                onClick={() => handleApprove(a)}
-                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold"
-                              >
-                                ✓ Quick Approve
-                              </button>
-                              <button
-                                onClick={() => { setRejectTarget(a); setRejectReason(''); setMsg(null); }}
-                                className="px-3 py-1.5 bg-rose-900/40 hover:bg-rose-800/60 text-rose-300 border border-rose-700/40 rounded-lg text-xs font-bold"
-                              >
-                                ✗ Reject
-                              </button>
+                              <button onClick={() => openInspect(a)} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold">Inspect Docs</button>
+                              <button onClick={() => handleApprove(a)} className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold">✓ Quick Approve</button>
+                              <button onClick={() => { setRejectTarget(a); setRejectReason(''); setMsg(null); }}
+                                className="px-3 py-1.5 bg-rose-900/40 hover:bg-rose-800/60 text-rose-300 border border-rose-700/40 rounded-lg text-xs font-bold">✗ Reject</button>
                             </td>
                           </tr>
                         );
@@ -1354,45 +1679,66 @@
             </div>
           )}
 
+          {activeTab === 'borrowers' && (
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
+              <h2 className="text-lg font-bold text-white mb-1">Verified Borrowers &amp; Revolving Credit Limits</h2>
+              <p className="text-xs text-slate-400 mb-4">Override assigned credit limits with logged administrative justification</p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs text-slate-300">
+                  <thead className="bg-slate-950 uppercase text-slate-400">
+                    <tr><th className="p-3">Borrower</th><th className="p-3">Verified Income</th><th className="p-3">Assigned Limit</th><th className="p-3">Utilized</th><th className="p-3">Available</th><th className="p-3">Status</th><th className="p-3 text-right">Action</th></tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    {borrowers.map(b => (
+                      <tr key={b.id} className="hover:bg-slate-800/40">
+                        <td className="p-3 font-semibold text-white">{b.firstName} {b.lastName} <div className="text-slate-400 font-normal">{b.email}</div></td>
+                        <td className="p-3">₱{Number(b.verifiedMonthlyIncome || b.monthlyIncome || 0).toLocaleString()}</td>
+                        <td className="p-3 font-bold text-white">₱{Number(b.approvedCreditLimit || 0).toLocaleString()}</td>
+                        <td className="p-3 text-amber-400">₱{Number(b.drawnBalance || 0).toLocaleString()}</td>
+                        <td className="p-3 text-emerald-400 font-semibold">₱{Number(b.availableBalance || 0).toLocaleString()}</td>
+                        <td className="p-3"><span className="px-2 py-0.5 rounded bg-slate-800">{b.creditLineStatus || b.accountStatus}</span></td>
+                        <td className="p-3 text-right">
+                          <button onClick={() => { setOverrideTarget(b); setOverrideForm({ newCreditLimit: b.approvedCreditLimit || 10000, justification: '' }); }}
+                            className="px-3 py-1 bg-slate-800 hover:bg-slate-700 text-blue-300 border border-blue-500/30 rounded-lg font-semibold">Override Limit</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'delinquencies' && (
             <div className="space-y-6">
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4">
                   <div>
-                    <h2 className="text-lg font-bold text-white">Delinquent & Overdue Accounts</h2>
-                    <p className="text-xs text-slate-400">Installments past due date + grace period with automated daily penalties</p>
+                    <h2 className="text-lg font-bold text-white">Delinquent &amp; Overdue Accounts</h2>
+                    <p className="text-xs text-slate-400">Installments past due date + grace period with automated late penalties</p>
                   </div>
-                  <button
-                    onClick={handleRunDelinquencyCheck}
-                    className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs"
-                  >
-                    Run Overdue & Penalty Check
-                  </button>
+                  <div className="flex gap-2">
+                    <button onClick={handleDispatchReminders} className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold rounded-xl text-xs">
+                      Dispatch 3d/1d Reminders
+                    </button>
+                    <button onClick={handleRunDelinquencyCheck} className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs">
+                      Run Overdue &amp; Penalty Check
+                    </button>
+                  </div>
                 </div>
-
                 {delinquencies.length === 0 ? (
-                  <div className="py-8 text-center border border-dashed border-slate-800 rounded-xl text-slate-400 text-sm">
-                    No overdue installments found across active loans.
-                  </div>
+                  <div className="py-8 text-center border border-dashed border-slate-800 rounded-xl text-slate-400 text-sm">No overdue installments found across active loans.</div>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs text-slate-300">
                       <thead className="bg-slate-950 uppercase text-slate-400">
-                        <tr>
-                          <th className="p-3">Borrower</th>
-                          <th className="p-3">Loan / Inst #</th>
-                          <th className="p-3">Due Date</th>
-                          <th className="p-3">Days Overdue</th>
-                          <th className="p-3">Base Due</th>
-                          <th className="p-3">Penalty Fee</th>
-                          <th className="p-3">Total Due</th>
-                        </tr>
+                        <tr><th className="p-3">Borrower</th><th className="p-3">Loan / Inst #</th><th className="p-3">Due Date</th><th className="p-3">Days Overdue</th><th className="p-3">Base Due</th><th className="p-3">Penalty Fee</th><th className="p-3">Total Due</th></tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800">
                         {delinquencies.map(d => (
                           <tr key={d.installmentId} className="hover:bg-slate-800/40">
                             <td className="p-3 font-semibold text-white">{d.borrowerName} <div className="text-slate-400 font-normal">{d.borrowerEmail}</div></td>
-                            <td className="p-3">Loan #{d.loanId} • #{d.installmentNumber}</td>
+                            <td className="p-3">{d.loanReferenceNo || `Loan #${d.loanId}`} • #{d.installmentNumber}</td>
                             <td className="p-3 text-rose-300">{d.dueDate}</td>
                             <td className="p-3"><span className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-400 font-bold">{d.daysOverdue} days</span></td>
                             <td className="p-3">₱{Number(d.baseDue).toLocaleString()}</td>
@@ -1415,11 +1761,7 @@
                   <div className="overflow-x-auto">
                     <table className="w-full text-left text-xs text-slate-300">
                       <thead className="bg-slate-950 uppercase text-slate-400">
-                        <tr>
-                          <th className="p-3">Timestamp</th>
-                          <th className="p-3">Borrower</th>
-                          <th className="p-3">Details</th>
-                        </tr>
+                        <tr><th className="p-3">Timestamp</th><th className="p-3">Borrower</th><th className="p-3">Details</th></tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800">
                         {penaltyLogs.map((log, i) => (
@@ -1437,7 +1779,6 @@
             </div>
           )}
 
-          {/* Integrated Document Viewer & Limit Adjustment Modal */}
           {inspectTarget && (
             <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
               <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-3xl w-full p-6 shadow-2xl space-y-5 my-8">
@@ -1451,58 +1792,46 @@
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3 space-y-2">
-                    <div className="text-xs font-bold text-emerald-400 uppercase">Gov't ID ({inspectTarget.idType} • {inspectTarget.idNumber})</div>
-                    <img
-                      src={inspectTarget.idDocumentUrl}
-                      alt="Government ID"
-                      className="w-full h-44 object-cover rounded-xl border border-slate-800 bg-slate-900"
-                    />
+                    <div className="text-xs font-bold text-emerald-400 uppercase">Gov&apos;t ID ({inspectTarget.idType} • {inspectTarget.idNumber})</div>
+                    <SecureDocumentViewer url={inspectTarget.idDocumentUrl} label="Gov't ID" className="w-full h-44" />
                   </div>
                   <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3 space-y-2">
                     <div className="text-xs font-bold text-blue-400 uppercase">Proof of Income ({inspectTarget.proofOfIncomeType})</div>
-                    <img
-                      src={inspectTarget.proofOfIncomeUrl}
-                      alt="Proof of Income"
-                      className="w-full h-44 object-cover rounded-xl border border-slate-800 bg-slate-900"
-                    />
+                    <SecureDocumentViewer url={inspectTarget.proofOfIncomeUrl} label="Proof of Income" className="w-full h-44" />
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-950 border border-slate-800 rounded-2xl p-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 bg-slate-950 border border-slate-800 rounded-2xl p-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Verified Income (₱)</label>
+                    <input type="number" value={verifiedIncomeInput}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value) || 0;
+                        setVerifiedIncomeInput(v);
+                        setCustomLimit(computeAppendixALimit(v, inspectTarget.employmentStatus));
+                      }}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white text-sm" />
+                  </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Approved Credit Limit (₱)</label>
-                    <input
-                      type="number" min="1000" step="500" value={customLimit}
-                      onChange={(e) => setCustomLimit(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white font-bold text-sm"
-                    />
-                    <span className="text-[11px] text-slate-400 mt-1 block">Algorithmic 40% recommendation pre-filled</span>
+                    <input type="number" min="1000" step="500" value={customLimit} onChange={(e) => setCustomLimit(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white font-bold text-sm" />
+                    <span className="text-[11px] text-slate-400 mt-1 block">Appendix A: ₱{computeAppendixALimit(verifiedIncomeInput, inspectTarget.employmentStatus).toLocaleString()}</span>
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Underwriter Notes</label>
-                    <input
-                      type="text" value={reviewNotes}
-                      onChange={(e) => setReviewNotes(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white text-sm"
-                    />
+                    <input type="text" value={reviewNotes} onChange={(e) => setReviewNotes(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-900 border border-slate-700 rounded-xl text-white text-sm" />
                   </div>
                 </div>
 
                 <div className="flex justify-end space-x-2">
                   <button type="button" onClick={() => setInspectTarget(null)} className="px-4 py-2 bg-slate-800 text-slate-300 rounded-xl text-xs">Close</button>
-                  <button
-                    type="button"
-                    onClick={() => { setRejectTarget(inspectTarget); setRejectReason(''); }}
-                    className="px-4 py-2 bg-rose-900/50 hover:bg-rose-800 text-rose-200 rounded-xl text-xs font-bold"
-                  >
-                    ✗ Reject
-                  </button>
-                  <button
-                    type="button"
-                    disabled={submitting || Number(customLimit) < 1000}
-                    onClick={() => handleApprove(inspectTarget, customLimit, reviewNotes)}
-                    className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-bold disabled:opacity-50"
-                  >
+                  <button type="button" onClick={() => { setRejectTarget(inspectTarget); setRejectReason(''); }}
+                    className="px-4 py-2 bg-rose-900/50 hover:bg-rose-800 text-rose-200 rounded-xl text-xs font-bold">✗ Reject</button>
+                  <button type="button" disabled={submitting || Number(customLimit) < 1000}
+                    onClick={() => handleApprove(inspectTarget, customLimit, reviewNotes, verifiedIncomeInput)}
+                    className="px-5 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-xl text-xs font-bold disabled:opacity-50">
                     {submitting ? 'Approving...' : `✓ Approve ₱${Number(customLimit).toLocaleString()} Limit`}
                   </button>
                 </div>
@@ -1510,7 +1839,6 @@
             </div>
           )}
 
-          {/* Reject Reason Modal */}
           {rejectTarget && (
             <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-slate-900 border border-rose-800/50 rounded-3xl max-w-md w-full p-6 shadow-2xl">
@@ -1518,25 +1846,53 @@
                   <h3 className="text-lg font-bold text-white">Reject KYC Application</h3>
                   <button onClick={() => setRejectTarget(null)} className="text-slate-400 hover:text-white font-bold">✕</button>
                 </div>
-                <div className="mb-4 p-3 bg-slate-950 rounded-xl">
-                  <div className="text-sm font-semibold text-white">{rejectTarget.firstName} {rejectTarget.lastName}</div>
-                  <div className="text-xs text-slate-400">{rejectTarget.email} • Income: ₱{(rejectTarget.monthlyIncome || 0).toLocaleString()}</div>
+                <div className="flex flex-wrap gap-1.5 mb-3">
+                  {REJECTION_PRESETS.map(p => (
+                    <button key={p} type="button" onClick={() => setRejectReason(p)}
+                      className="px-2 py-1 bg-slate-800 text-rose-200 rounded text-[11px] border border-slate-700">{p}</button>
+                  ))}
                 </div>
                 <form onSubmit={handleRejectSubmit} className="space-y-4">
                   <div>
-                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Rejection Reason *</label>
-                    <textarea
-                      required rows={3} value={rejectReason}
-                      onChange={(e) => setRejectReason(e.target.value)}
-                      placeholder="e.g. Insufficient income verification documents. Declared income does not match submitted payslip."
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm resize-none"
-                    />
+                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Itemized Rejection Reason *</label>
+                    <textarea required rows={3} value={rejectReason} onChange={(e) => setRejectReason(e.target.value)}
+                      placeholder="Select a preset above or enter itemized feedback..."
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm resize-none" />
                   </div>
                   <div className="flex justify-end space-x-2">
                     <button type="button" onClick={() => setRejectTarget(null)} className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs">Cancel</button>
                     <button type="submit" disabled={submitting || !rejectReason.trim()} className="px-4 py-2 bg-rose-700 hover:bg-rose-600 text-white font-bold rounded-lg text-xs disabled:opacity-50">
                       {submitting ? 'Submitting...' : 'Confirm Rejection'}
                     </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {overrideTarget && (
+            <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-6 shadow-2xl">
+                <div className="flex justify-between items-center mb-4">
+                  <h3 className="text-lg font-bold text-white">Override Credit Limit</h3>
+                  <button onClick={() => setOverrideTarget(null)} className="text-slate-400 hover:text-white font-bold">✕</button>
+                </div>
+                <form onSubmit={handleOverrideSubmit} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">New Credit Limit (₱) *</label>
+                    <input type="number" required min="1000" step="500" value={overrideForm.newCreditLimit}
+                      onChange={(e) => setOverrideForm({ ...overrideForm, newCreditLimit: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 uppercase mb-1">Justification *</label>
+                    <textarea rows={2} required value={overrideForm.justification}
+                      onChange={(e) => setOverrideForm({ ...overrideForm, justification: e.target.value })}
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm" />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button type="button" onClick={() => setOverrideTarget(null)} className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs">Cancel</button>
+                    <button type="submit" disabled={submitting} className="px-4 py-2 bg-blue-600 text-white font-bold rounded-lg text-xs">Save Override</button>
                   </div>
                 </form>
               </div>
@@ -1641,31 +1997,29 @@
             </div>
           )}
 
-          {/* Portfolio KPI Cards */}
-          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+          {/* Portfolio KPI Cards (FR-035) */}
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-              <span className="text-xs text-slate-400 uppercase block mb-1">Total Users</span>
-              <span className="text-2xl font-bold text-white">{metrics?.totalUsers || 0}</span>
-            </div>
-            <div className="bg-slate-900 border border-emerald-500/20 rounded-xl p-4">
-              <span className="text-xs text-slate-400 uppercase block mb-1">Approved Credit</span>
-              <span className="text-xl font-bold text-emerald-400">₱ {(metrics?.totalApprovedCredit || 0).toLocaleString()}</span>
+              <span className="text-xs text-slate-400 uppercase block mb-1">Active Borrowers</span>
+              <span className="text-2xl font-bold text-emerald-400">{metrics?.totalActiveBorrowers ?? metrics?.verifiedKycCount ?? 0}</span>
+              <span className="text-[11px] text-slate-500 block">Lines: {metrics?.activeCreditLines || 0}</span>
             </div>
             <div className="bg-slate-900 border border-blue-500/20 rounded-xl p-4">
-              <span className="text-xs text-slate-400 uppercase block mb-1">Disbursed Funds</span>
+              <span className="text-xs text-slate-400 uppercase block mb-1">Disbursed Capital</span>
               <span className="text-xl font-bold text-blue-400">₱ {(metrics?.totalDisbursedFunds || 0).toLocaleString()}</span>
             </div>
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-              <span className="text-xs text-slate-400 uppercase block mb-1">Active Lines</span>
-              <span className="text-2xl font-bold text-white">{metrics?.activeCreditLines || 0}</span>
+            <div className="bg-slate-900 border border-emerald-500/20 rounded-xl p-4">
+              <span className="text-xs text-slate-400 uppercase block mb-1">Recovered Capital</span>
+              <span className="text-xl font-bold text-emerald-400">₱ {(metrics?.totalCollectedPayments || 0).toLocaleString()}</span>
             </div>
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-              <span className="text-xs text-slate-400 uppercase block mb-1">Recovery Rate</span>
-              <span className="text-2xl font-bold text-emerald-400">{metrics?.repaymentRecoveryRate ?? 100}%</span>
+            <div className="bg-slate-900 border border-amber-500/20 rounded-xl p-4">
+              <span className="text-xs text-slate-400 uppercase block mb-1">Outstanding Balance</span>
+              <span className="text-xl font-bold text-amber-400">₱ {(metrics?.totalOutstandingBalance || 0).toLocaleString()}</span>
             </div>
             <div className="bg-slate-900 border border-rose-500/20 rounded-xl p-4">
-              <span className="text-xs text-slate-400 uppercase block mb-1">Delinquency Rate</span>
+              <span className="text-xs text-slate-400 uppercase block mb-1">NPL Ratio</span>
               <span className="text-2xl font-bold text-rose-400">{metrics?.nonPerformingLoanRatio ?? 0}%</span>
+              <span className="text-[11px] text-slate-500 block">Recovery: {metrics?.repaymentRecoveryRate ?? 100}%</span>
             </div>
           </div>
 
@@ -1790,6 +2144,7 @@
                       <th className="p-3">Timestamp</th>
                       <th className="p-3">Actor</th>
                       <th className="p-3">Action</th>
+                      <th className="p-3">Prior → New</th>
                       <th className="p-3">Details</th>
                     </tr>
                   </thead>
@@ -1799,6 +2154,7 @@
                         <td className="p-3 text-slate-400 whitespace-nowrap">{log.timestamp ? new Date(log.timestamp).toLocaleString() : '—'}</td>
                         <td className="p-3 font-semibold text-slate-200">{log.performedBy || '—'}</td>
                         <td className="p-3"><span className="px-2 py-0.5 rounded bg-slate-800 text-amber-300 font-mono font-semibold text-[11px]">{log.action}</span></td>
+                        <td className="p-3 font-mono text-[11px]">{log.priorValue || log.newValue ? `${log.priorValue || '—'} → ${log.newValue || '—'}` : '—'}</td>
                         <td className="p-3 text-slate-400 max-w-md truncate">{log.details || '—'}</td>
                       </tr>
                     ))}
@@ -2294,6 +2650,9 @@
 
       const renderView = () => {
         const basePath = currentPath.split('?')[0];
+        if (basePath.startsWith('/checkout/')) {
+          return <CheckoutView sessionId={basePath.replace('/checkout/', '')} onNavigate={navigate} />;
+        }
         switch (basePath) {
           case '/login': return <LoginView onNavigate={navigate} />;
           case '/register': return <RegisterView onNavigate={navigate} />;

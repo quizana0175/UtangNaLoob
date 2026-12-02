@@ -51,19 +51,44 @@ public class PaymentWebhookController {
 
         try {
             JsonNode root = objectMapper.readTree(rawPayload);
-            String eventType = root.path("event").asText("payment.paid");
+            // Support both direct JSON format and PayMongo nested webhook format
+            String eventType = root.path("event").asText("");
+            if (eventType.isBlank()) {
+                eventType = root.path("data").path("attributes").path("type").asText("payment.paid");
+            }
 
             if (!"checkout.session.completed".equalsIgnoreCase(eventType)
+                    && !"checkout_session.payment.paid".equalsIgnoreCase(eventType)
                     && !"payment.paid".equalsIgnoreCase(eventType)) {
                 return ResponseEntity.ok(new MessageResponse("Webhook event acknowledged: " + eventType, true));
             }
 
             JsonNode data = root.has("data") ? root.get("data") : root;
-            String externalPaymentId = data.path("externalTransactionId").asText("");
-            long loanId = data.path("loanId").asLong(0);
-            Long installmentId = data.hasNonNull("installmentId") ? data.get("installmentId").asLong() : null;
-            BigDecimal amount = new BigDecimal(data.path("amount").asText("0"));
-            String paymentMethod = data.path("paymentMethod").asText("PAYMONGO_WEBHOOK");
+            String externalPaymentId;
+            long loanId;
+            Long installmentId;
+            BigDecimal amount;
+            String paymentMethod;
+
+            if (data.has("attributes") && data.path("attributes").has("data")) {
+                JsonNode eventData = data.path("attributes").path("data");
+                JsonNode attrs = eventData.path("attributes");
+                JsonNode meta = attrs.path("metadata");
+                externalPaymentId = eventData.path("id").asText("");
+                loanId = meta.path("loanId").asLong(0);
+                installmentId = meta.hasNonNull("installmentId") ? meta.get("installmentId").asLong() : null;
+                long centavos = attrs.path("amount").asLong(0);
+                amount = centavos > 0
+                        ? BigDecimal.valueOf(centavos).divide(BigDecimal.valueOf(100))
+                        : new BigDecimal(meta.path("amount").asText("0"));
+                paymentMethod = attrs.path("source").path("type").asText("PAYMONGO_WEBHOOK").toUpperCase();
+            } else {
+                externalPaymentId = data.path("externalTransactionId").asText("");
+                loanId = data.path("loanId").asLong(0);
+                installmentId = data.hasNonNull("installmentId") ? data.get("installmentId").asLong() : null;
+                amount = new BigDecimal(data.path("amount").asText("0"));
+                paymentMethod = data.path("paymentMethod").asText("PAYMONGO_WEBHOOK");
+            }
 
             PaymentReceiptResponse receipt = lendingService.processWebhookPayment(
                     externalPaymentId,

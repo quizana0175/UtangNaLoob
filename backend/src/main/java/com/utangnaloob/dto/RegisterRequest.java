@@ -3,6 +3,7 @@ package com.utangnaloob.dto;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import java.util.Set;
 
@@ -25,6 +26,7 @@ public class RegisterRequest {
     private String password;
 
     @NotBlank(message = "Phone number is required")
+    @Pattern(regexp = "^(\\+?63|0)9\\d{9}$", message = "Phone number must be a valid Philippine mobile number (+639XXXXXXXXX or 09XXXXXXXXX)")
     private String phoneNumber;
 
     private String dateOfBirth;

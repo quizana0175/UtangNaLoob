@@ -10,6 +10,7 @@ import Profile from './pages/Profile';
 import BorrowerDashboard from './pages/BorrowerDashboard';
 import UnderwriterDashboard from './pages/UnderwriterDashboard';
 import AdminDashboard from './pages/AdminDashboard';
+import Checkout from './pages/Checkout';
 import Unauthorized from './pages/Unauthorized';
 
 function MainRouter() {
@@ -43,6 +44,10 @@ function MainRouter() {
 
   const renderContent = () => {
     const basePath = currentPath.split('?')[0];
+    if (basePath.startsWith('/checkout/')) {
+      const sessionId = basePath.replace('/checkout/', '');
+      return <Checkout sessionId={sessionId} onNavigate={navigate} />;
+    }
     switch (basePath) {
       case '/login':
         return <Login onNavigate={navigate} />;
@@ -61,7 +66,7 @@ function MainRouter() {
       case '/dashboard/borrower':
         return (
           <ProtectedRoute allowedRoles={['ROLE_BORROWER', 'ROLE_ADMIN']} onNavigate={navigate}>
-            <BorrowerDashboard />
+            <BorrowerDashboard onNavigate={navigate} />
           </ProtectedRoute>
         );
       case '/dashboard/underwriter':

@@ -65,10 +65,14 @@ public class UserService {
             response.setIdType(kyc.getIdType());
             response.setIdNumber(kyc.getIdNumber());
             response.setIdDocumentUrl(kyc.getIdDocumentUrl());
+            response.setIdDocumentPublicId(kyc.getIdDocumentPublicId());
             response.setProofOfIncomeType(kyc.getProofOfIncomeType());
             response.setProofOfIncomeUrl(kyc.getProofOfIncomeUrl());
+            response.setProofOfIncomePublicId(kyc.getProofOfIncomePublicId());
             response.setVerifiedMonthlyIncome(kyc.getVerifiedMonthlyIncome());
+            response.setRecommendedCreditLimit(kyc.getRecommendedCreditLimit());
             response.setNotesOrRejectionReason(kyc.getNotesOrRejectionReason());
+            response.setSubmittedAt(kyc.getSubmittedAt());
         }
 
         // Attach Credit Line details if present
@@ -159,14 +163,19 @@ public class UserService {
             }
         }
 
+        String priorRoles = user.getRoles().stream().map(r -> r.getName().name()).collect(Collectors.joining(", "));
         user.setRoles(roles);
         User updated = userRepository.save(user);
+        String newRoles = roles.stream().map(r -> r.getName().name()).collect(Collectors.joining(", "));
 
-        auditLogService.log(
+        auditLogService.logChange(
                 "ROLE_UPDATED",
                 adminEmail,
                 user.getEmail(),
-                "Roles updated to: " + roles.stream().map(r -> r.getName().name()).collect(Collectors.joining(", ")),
+                "Roles updated to: " + newRoles,
+                priorRoles,
+                newRoles,
+                "USER",
                 ipAddress
         );
 
@@ -189,15 +198,19 @@ public class UserService {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new RuntimeException("User not found with id: " + userId));
 
-        String newStatus = "ACTIVE".equalsIgnoreCase(user.getAccountStatus()) ? "LOCKED" : "ACTIVE";
+        String priorStatus = user.getAccountStatus();
+        String newStatus = "ACTIVE".equalsIgnoreCase(priorStatus) ? "LOCKED" : "ACTIVE";
         user.setAccountStatus(newStatus);
         User updated = userRepository.save(user);
 
-        auditLogService.log(
+        auditLogService.logChange(
                 "USER_STATUS_TOGGLED",
                 adminEmail,
                 user.getEmail(),
                 "Account status changed to: " + newStatus,
+                priorStatus,
+                newStatus,
+                "USER",
                 ipAddress
         );
 

@@ -1,10 +1,14 @@
 package com.utangnaloob.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.utangnaloob.entity.NotificationLog;
+import com.utangnaloob.repository.NotificationLogRepository;
+import com.utangnaloob.repository.UserRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -16,6 +20,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +46,12 @@ public class BrevoEmailService {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private NotificationLogRepository notificationLogRepository;
+
+    @Autowired
+    private UserRepository userRepository;
+
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -51,17 +62,39 @@ public class BrevoEmailService {
 
     /**
      * Core helper to dispatch an HTML email via Brevo Transactional Email API.
-     * Gracefully returns false without throwing if Brevo is unconfigured or unreachable (NFR-R3).
+     * Persists every notification in NotificationLog and queues failures for retry (NFR-R3).
      */
     public boolean sendHtmlEmail(String toEmail, String toName, String subject, String htmlContent) {
-        if (!isConfigured()) {
-            logger.warn("Brevo API key is not configured (BREVO_API_KEY). Skipping email '{}' for {}", subject, toEmail);
-            return false;
-        }
+        return sendHtmlEmail(toEmail, toName, subject, htmlContent, "TRANSACTIONAL");
+    }
+
+    public boolean sendHtmlEmail(String toEmail, String toName, String subject, String htmlContent, String notificationType) {
         if (toEmail == null || toEmail.isBlank()) {
             return false;
         }
 
+        NotificationLog log = new NotificationLog();
+        userRepository.findByEmail(toEmail.trim().toLowerCase()).ifPresent(log::setUser);
+        log.setChannel("EMAIL");
+        log.setNotificationType(notificationType != null ? notificationType : "TRANSACTIONAL");
+        log.setRecipientAddress(toEmail.trim().toLowerCase());
+        log.setSubject(subject);
+        log.setMessageBody(htmlContent);
+
+        if (!isConfigured()) {
+            logger.warn("Brevo API key is not configured (BREVO_API_KEY). Logged sandbox email '{}' for {}", subject, toEmail);
+            log.setDispatchStatus("SANDBOX_LOGGED");
+            log.setSentAt(LocalDateTime.now());
+            notificationLogRepository.save(log);
+            return false;
+        }
+
+        boolean sent = dispatchViaBrevo(toEmail, toName, subject, htmlContent, log);
+        notificationLogRepository.save(log);
+        return sent;
+    }
+
+    private boolean dispatchViaBrevo(String toEmail, String toName, String subject, String htmlContent, NotificationLog log) {
         try {
             String safeName = (toName != null && !toName.isBlank()) ? toName : "Valued Borrower";
 
@@ -86,15 +119,47 @@ public class BrevoEmailService {
 
             if (response.statusCode() >= 200 && response.statusCode() < 300) {
                 logger.info("Brevo email '{}' sent successfully to {} (status {})", subject, toEmail, response.statusCode());
+                log.setDispatchStatus("SENT");
+                log.setSentAt(LocalDateTime.now());
+                log.setErrorMessage(null);
                 return true;
             } else {
                 logger.error("Brevo API returned error status {} for '{}' to {}: {}", response.statusCode(), subject, toEmail, response.body());
+                log.setDispatchStatus("QUEUED_RETRY");
+                log.setErrorMessage("HTTP " + response.statusCode());
                 return false;
             }
         } catch (Exception e) {
             logger.error("Failed to send Brevo email '{}' to {}: {}", subject, toEmail, e.getMessage());
+            log.setDispatchStatus("QUEUED_RETRY");
+            log.setErrorMessage(e.getMessage() != null ? e.getMessage().substring(0, Math.min(450, e.getMessage().length())) : "Network error");
             return false;
         }
+    }
+
+    /**
+     * NFR-R3: Retry queued failed email notifications every 5 minutes without impacting financial commits.
+     */
+    @Scheduled(fixedDelay = 300000)
+    public void retryQueuedNotifications() {
+        if (!isConfigured()) {
+            return;
+        }
+        List<NotificationLog> queued = notificationLogRepository
+                .findByDispatchStatusAndRetryCountLessThanOrderByCreatedAtAsc("QUEUED_RETRY", 3);
+        for (NotificationLog log : queued) {
+            if (!"EMAIL".equalsIgnoreCase(log.getChannel())) continue;
+            log.setRetryCount(log.getRetryCount() + 1);
+            boolean ok = dispatchViaBrevo(log.getRecipientAddress(), null, log.getSubject(), log.getMessageBody(), log);
+            if (!ok && log.getRetryCount() >= 3) {
+                log.setDispatchStatus("FAILED");
+            }
+            notificationLogRepository.save(log);
+        }
+    }
+
+    public List<NotificationLog> getUserNotifications(Long userId) {
+        return notificationLogRepository.findByUserIdOrderByCreatedAtDesc(userId);
     }
 
     public boolean sendPasswordResetEmail(String toEmail, String toName, String token, int expiryMinutes) {
@@ -106,7 +171,7 @@ public class BrevoEmailService {
                 + "<p style=\"font-size: 13px; color: #94a3b8;\">Or copy and paste this verification token into the Reset Password form:</p>"
                 + "<p style=\"background: #020617; padding: 10px 14px; border-radius: 6px; font-family: monospace; color: #fbbf24; word-break: break-all;\">" + escapeHtml(token) + "</p>"
                 + "<p style=\"font-size: 12px; color: #64748b; margin-top: 24px;\">If you did not request this, you can safely ignore this email.</p>";
-        return sendHtmlEmail(toEmail, toName, "Reset Your Utang na Loob Password", wrapLayout(body));
+        return sendHtmlEmail(toEmail, toName, "Reset Your Utang na Loob Password", wrapLayout(body), "PASSWORD_RESET");
     }
 
     /**
@@ -125,7 +190,7 @@ public class BrevoEmailService {
                 + "<div><strong>Available Credit Limit:</strong> PHP " + availableCredit + "</div>"
                 + "</div>"
                 + "<p style=\"font-size: 12px; color: #64748b;\">Utang na Loob Automated Ledger System</p>";
-        return sendHtmlEmail(toEmail, toName, "Payment Receipt (" + txRef + ") - Utang na Loob", wrapLayout(body));
+        return sendHtmlEmail(toEmail, toName, "Payment Receipt (" + txRef + ") - Utang na Loob", wrapLayout(body), "PAYMENT_RECEIPT");
     }
 
     /**
@@ -142,7 +207,7 @@ public class BrevoEmailService {
                 + "<div><strong>Due Date:</strong> " + dueDate + "</div>"
                 + "</div>"
                 + "<p>Please settle on or before the due date to avoid late penalties and keep your credit standing active.</p>";
-        return sendHtmlEmail(toEmail, toName, "Payment Due in " + daysRemaining + " Day(s) - Utang na Loob", wrapLayout(body));
+        return sendHtmlEmail(toEmail, toName, "Payment Due in " + daysRemaining + " Day(s) - Utang na Loob", wrapLayout(body), "DUE_REMINDER");
     }
 
     /**
@@ -160,7 +225,7 @@ public class BrevoEmailService {
                 + "<div><strong>Total Amount to Settle:</strong> PHP " + totalPayable + "</div>"
                 + "</div>"
                 + "<p>Your revolving credit line is temporarily suspended for new drawdowns until overdue balances and penalties are settled in full. Please log in to your Borrower Portal to pay via GCash, Maya, or Card.</p>";
-        return sendHtmlEmail(toEmail, toName, "URGENT: Overdue Payment Notice (Loan #" + loanId + ") - Utang na Loob", wrapLayout(body));
+        return sendHtmlEmail(toEmail, toName, "URGENT: Overdue Payment Notice (Loan #" + loanId + ") - Utang na Loob", wrapLayout(body), "OVERDUE_ALERT");
     }
 
     /**
@@ -188,7 +253,7 @@ public class BrevoEmailService {
                     + "</div>"
                     + "<p>Please log in to your Borrower Dashboard to update and resubmit your documents.</p>";
         }
-        return sendHtmlEmail(toEmail, toName, subject, wrapLayout(body));
+        return sendHtmlEmail(toEmail, toName, subject, wrapLayout(body), "KYC_DECISION");
     }
 
     /**
@@ -205,7 +270,7 @@ public class BrevoEmailService {
                 + "<div><strong>Schedule:</strong> " + terms + " term(s) (" + escapeHtml(frequency) + ")</div>"
                 + "</div>"
                 + "<p>Log in anytime to view your itemized amortization schedule or make early repayments.</p>";
-        return sendHtmlEmail(toEmail, toName, "Loan Disbursal Statement (Loan #" + loanId + ") - Utang na Loob", wrapLayout(body));
+        return sendHtmlEmail(toEmail, toName, "Loan Disbursal Statement (Loan #" + loanId + ") - Utang na Loob", wrapLayout(body), "LOAN_DISBURSAL");
     }
 
     /**
@@ -219,7 +284,7 @@ public class BrevoEmailService {
                 + "<div><strong>Previous Limit:</strong> PHP " + oldLimit + "</div>"
                 + "<div><strong>New Credit Limit:</strong> PHP " + newLimit + "</div>"
                 + "</div>";
-        return sendHtmlEmail(toEmail, toName, "Your Credit Limit Has Increased! - Utang na Loob", wrapLayout(body));
+        return sendHtmlEmail(toEmail, toName, "Your Credit Limit Has Increased! - Utang na Loob", wrapLayout(body), "LIMIT_UPGRADE");
     }
 
     private String wrapLayout(String innerHtml) {

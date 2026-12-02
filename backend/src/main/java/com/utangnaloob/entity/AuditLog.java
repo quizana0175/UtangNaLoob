@@ -23,6 +23,15 @@ public class AuditLog {
     @Column(length = 1000)
     private String details;
 
+    @Column(length = 500)
+    private String priorValue;
+
+    @Column(length = 500)
+    private String newValue;
+
+    @Column(length = 80)
+    private String affectedEntity;
+
     @Column(length = 50)
     private String ipAddress;
 
@@ -39,6 +48,14 @@ public class AuditLog {
         this.details = details;
         this.ipAddress = ipAddress;
         this.timestamp = LocalDateTime.now();
+    }
+
+    public AuditLog(String action, String performedBy, String targetUser, String details,
+                    String priorValue, String newValue, String affectedEntity, String ipAddress) {
+        this(action, performedBy, targetUser, details, ipAddress);
+        this.priorValue = priorValue;
+        this.newValue = newValue;
+        this.affectedEntity = affectedEntity;
     }
 
     // Getters and Setters
@@ -80,6 +97,30 @@ public class AuditLog {
 
     public void setDetails(String details) {
         this.details = details;
+    }
+
+    public String getPriorValue() {
+        return priorValue;
+    }
+
+    public void setPriorValue(String priorValue) {
+        this.priorValue = priorValue;
+    }
+
+    public String getNewValue() {
+        return newValue;
+    }
+
+    public void setNewValue(String newValue) {
+        this.newValue = newValue;
+    }
+
+    public String getAffectedEntity() {
+        return affectedEntity;
+    }
+
+    public void setAffectedEntity(String affectedEntity) {
+        this.affectedEntity = affectedEntity;
     }
 
     public String getIpAddress() {

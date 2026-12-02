@@ -15,5 +15,6 @@ public interface AmortizationScheduleRepository extends JpaRepository<Amortizati
     List<AmortizationSchedule> findByStatusOrderByDueDateAsc(String status);
     List<AmortizationSchedule> findByLoanUserIdAndStatusInOrderByDueDateAsc(Long userId, List<String> statuses);
     List<AmortizationSchedule> findByStatusAndDueDateIn(String status, List<LocalDate> dates);
+    List<AmortizationSchedule> findByStatusInAndDueDateIn(List<String> statuses, List<LocalDate> dates);
     boolean existsByLoanUserIdAndStatus(Long userId, String status);
 }

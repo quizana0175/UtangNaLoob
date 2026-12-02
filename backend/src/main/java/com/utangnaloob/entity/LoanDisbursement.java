@@ -15,6 +15,9 @@ public class LoanDisbursement {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @Column(name = "loan_reference_no", unique = true, length = 64)
+    private String loanReferenceNo;
+
     @ManyToOne(fetch = FetchType.EAGER)
     @JoinColumn(name = "user_id", nullable = false)
     private User user;
@@ -49,6 +52,15 @@ public class LoanDisbursement {
     @Column(length = 255)
     private String loanPurpose;
 
+    @Column(name = "disbursement_channel", length = 40)
+    private String disbursementChannel = "GCASH"; // GCASH, MAYA, BANK_TRANSFER
+
+    @Column(name = "disbursement_account", length = 100)
+    private String disbursementAccount;
+
+    @Column(name = "disbursement_reference", length = 100)
+    private String disbursementReference;
+
     @Column(name = "disbursed_at", nullable = false)
     private LocalDateTime disbursedAt = LocalDateTime.now();
 
@@ -65,6 +77,14 @@ public class LoanDisbursement {
 
     public void setId(Long id) {
         this.id = id;
+    }
+
+    public String getLoanReferenceNo() {
+        return loanReferenceNo;
+    }
+
+    public void setLoanReferenceNo(String loanReferenceNo) {
+        this.loanReferenceNo = loanReferenceNo;
     }
 
     public User getUser() {
@@ -153,6 +173,30 @@ public class LoanDisbursement {
 
     public void setLoanPurpose(String loanPurpose) {
         this.loanPurpose = loanPurpose;
+    }
+
+    public String getDisbursementChannel() {
+        return disbursementChannel;
+    }
+
+    public void setDisbursementChannel(String disbursementChannel) {
+        this.disbursementChannel = disbursementChannel;
+    }
+
+    public String getDisbursementAccount() {
+        return disbursementAccount;
+    }
+
+    public void setDisbursementAccount(String disbursementAccount) {
+        this.disbursementAccount = disbursementAccount;
+    }
+
+    public String getDisbursementReference() {
+        return disbursementReference;
+    }
+
+    public void setDisbursementReference(String disbursementReference) {
+        this.disbursementReference = disbursementReference;
     }
 
     public LocalDateTime getDisbursedAt() {

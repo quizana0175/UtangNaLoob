@@ -1,6 +1,7 @@
 package com.utangnaloob.service;
 
 import com.utangnaloob.dto.LoanRequestDto;
+import com.utangnaloob.dto.LoanSimulationResponse;
 import com.utangnaloob.dto.PaymentReceiptResponse;
 import com.utangnaloob.dto.PaymentRequestDto;
 import com.utangnaloob.entity.*;
@@ -13,10 +14,8 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.UUID;
+import java.time.Year;
+import java.util.*;
 
 @Service
 public class LendingService {
@@ -48,6 +47,99 @@ public class LendingService {
     @Autowired
     private BrevoEmailService brevoEmailService;
 
+    private BigDecimal getDecimalParam(String key, BigDecimal fallback) {
+        return systemParameterRepository.findByParamKey(key)
+                .map(p -> {
+                    try {
+                        return new BigDecimal(p.getParamValue().trim());
+                    } catch (Exception e) {
+                        return fallback;
+                    }
+                })
+                .orElse(fallback);
+    }
+
+    /**
+     * FR-014 / FR-015 / NFR-P2 / SRS Section 2.4:
+     * Deterministic amortization simulator using BigDecimal Banker's Rounding (RoundingMode.HALF_EVEN)
+     * with exact centavo reconciliation on the final installment.
+     */
+    public LoanSimulationResponse simulateLoan(LoanRequestDto requestDto) {
+        if (requestDto == null || requestDto.getAmount() == null) {
+            throw new IllegalArgumentException("Requested loan amount is required.");
+        }
+        BigDecimal requestedAmount = requestDto.getAmount().setScale(2, RoundingMode.HALF_EVEN);
+        BigDecimal minLoanAmount = getDecimalParam("MIN_LOAN_AMOUNT", BigDecimal.valueOf(1000.00));
+        if (requestedAmount.compareTo(minLoanAmount) < 0) {
+            throw new IllegalArgumentException("Minimum cash loan disbursement is PHP " + minLoanAmount + ".");
+        }
+
+        BigDecimal monthlyRate = getDecimalParam("MONTHLY_INTEREST_RATE", new BigDecimal("0.02"));
+        BigDecimal processingFeeRate = getDecimalParam("PROCESSING_FEE_RATE", new BigDecimal("0.015"));
+
+        int termMonths = requestDto.getInstallmentTermMonths() != null ? requestDto.getInstallmentTermMonths() : 3;
+        if (termMonths < 1 || termMonths > 12) {
+            throw new IllegalArgumentException("Installment duration must be between 1 and 12 months.");
+        }
+        String frequency = "BI_WEEKLY".equalsIgnoreCase(requestDto.getRepaymentFrequency()) ? "BI_WEEKLY" : "MONTHLY";
+        int totalInstallments = "BI_WEEKLY".equals(frequency) ? termMonths * 2 : termMonths;
+
+        BigDecimal totalInterest = requestedAmount.multiply(monthlyRate)
+                .multiply(BigDecimal.valueOf(termMonths))
+                .setScale(2, RoundingMode.HALF_EVEN);
+
+        BigDecimal processingFee = requestedAmount.multiply(processingFeeRate)
+                .max(new BigDecimal("150.00"))
+                .setScale(2, RoundingMode.HALF_EVEN);
+
+        BigDecimal totalRepayment = requestedAmount.add(totalInterest).add(processingFee);
+
+        BigDecimal basePrincipal = requestedAmount.divide(BigDecimal.valueOf(totalInstallments), 2, RoundingMode.HALF_EVEN);
+        BigDecimal baseInterest = totalInterest.divide(BigDecimal.valueOf(totalInstallments), 2, RoundingMode.HALF_EVEN);
+        BigDecimal baseFee = processingFee.divide(BigDecimal.valueOf(totalInstallments), 2, RoundingMode.HALF_EVEN);
+
+        BigDecimal accumulatedPrincipal = BigDecimal.ZERO;
+        BigDecimal accumulatedInterest = BigDecimal.ZERO;
+        BigDecimal accumulatedFee = BigDecimal.ZERO;
+        BigDecimal remainingPrincipal = requestedAmount;
+
+        List<LoanSimulationResponse.SimulatedInstallment> rows = new ArrayList<>();
+        LocalDate startDate = LocalDate.now();
+
+        for (int i = 1; i <= totalInstallments; i++) {
+            boolean isLast = (i == totalInstallments);
+            BigDecimal pDue = isLast ? requestedAmount.subtract(accumulatedPrincipal) : basePrincipal;
+            BigDecimal iDue = isLast ? totalInterest.subtract(accumulatedInterest) : baseInterest;
+            BigDecimal fDue = isLast ? processingFee.subtract(accumulatedFee) : baseFee;
+
+            accumulatedPrincipal = accumulatedPrincipal.add(pDue);
+            accumulatedInterest = accumulatedInterest.add(iDue);
+            accumulatedFee = accumulatedFee.add(fDue);
+            remainingPrincipal = remainingPrincipal.subtract(pDue).max(BigDecimal.ZERO);
+
+            BigDecimal tDue = pDue.add(iDue).add(fDue);
+            LocalDate dueDate = "BI_WEEKLY".equals(frequency)
+                    ? startDate.plusDays(i * 15L)
+                    : startDate.plusMonths(i);
+
+            rows.add(new LoanSimulationResponse.SimulatedInstallment(
+                    i, dueDate, pDue, iDue, fDue, tDue, remainingPrincipal
+            ));
+        }
+
+        LoanSimulationResponse sim = new LoanSimulationResponse();
+        sim.setPrincipalAmount(requestedAmount);
+        sim.setInstallmentTermMonths(termMonths);
+        sim.setRepaymentFrequency(frequency);
+        sim.setTotalInstallments(totalInstallments);
+        sim.setMonthlyInterestRate(monthlyRate);
+        sim.setTotalInterestAmount(totalInterest);
+        sim.setProcessingFee(processingFee);
+        sim.setTotalRepaymentAmount(totalRepayment);
+        sim.setSchedule(rows);
+        return sim;
+    }
+
     @Transactional
     public LoanDisbursement requestLoan(String borrowerEmail, LoanRequestDto requestDto, String ipAddress) {
         User user = userRepository.findByEmail(borrowerEmail)
@@ -73,101 +165,76 @@ public class LendingService {
             throw new IllegalStateException("Your credit line is currently " + creditLine.getStatus() + ". Disbursements are disabled until overdue balances are settled.");
         }
 
-        BigDecimal requestedAmount = requestDto.getAmount();
+        LoanSimulationResponse sim = simulateLoan(requestDto);
+        BigDecimal requestedAmount = sim.getPrincipalAmount();
         BigDecimal availableBalance = creditLine.getAvailableBalance();
-
-        BigDecimal minLoanAmount = systemParameterRepository.findByParamKey("MIN_LOAN_AMOUNT")
-                .map(p -> {
-                    try {
-                        return new BigDecimal(p.getParamValue().trim());
-                    } catch (Exception e) {
-                        return BigDecimal.valueOf(1000.00);
-                    }
-                })
-                .orElse(BigDecimal.valueOf(1000.00));
-
-        if (requestedAmount.compareTo(minLoanAmount) < 0) {
-            throw new IllegalArgumentException("Minimum cash loan disbursement is PHP " + minLoanAmount + ".");
-        }
 
         if (requestedAmount.compareTo(availableBalance) > 0) {
             throw new IllegalArgumentException("Requested amount (PHP " + requestedAmount + ") exceeds your available revolving credit balance (PHP " + availableBalance + ").");
         }
 
-        // 3. Compute Interest, Fees and Terms from System Parameters
-        BigDecimal monthlyRate = systemParameterRepository.findByParamKey("MONTHLY_INTEREST_RATE")
-                .map(p -> {
-                    try {
-                        return new BigDecimal(p.getParamValue().trim());
-                    } catch (Exception e) {
-                        return new BigDecimal("0.02");
-                    }
-                })
-                .orElse(new BigDecimal("0.02"));
-
-        int termMonths = requestDto.getInstallmentTermMonths() != null ? requestDto.getInstallmentTermMonths() : 3;
-        String frequency = "BI_WEEKLY".equalsIgnoreCase(requestDto.getRepaymentFrequency()) ? "BI_WEEKLY" : "MONTHLY";
-
-        BigDecimal totalInterest = requestedAmount.multiply(monthlyRate)
-                .multiply(BigDecimal.valueOf(termMonths))
-                .setScale(2, RoundingMode.HALF_UP);
-
-        BigDecimal processingFee = requestedAmount.multiply(new BigDecimal("0.015")).max(new BigDecimal("150.00"))
-                .setScale(2, RoundingMode.HALF_UP);
-
-        BigDecimal totalRepayment = requestedAmount.add(totalInterest).add(processingFee);
-
         // 4. Update Credit Line: deduct available balance, add drawn balance
-        creditLine.setAvailableBalance(creditLine.getAvailableBalance().subtract(requestedAmount));
+        BigDecimal priorAvailable = creditLine.getAvailableBalance();
+        creditLine.setAvailableBalance(priorAvailable.subtract(requestedAmount));
         creditLine.setDrawnBalance(creditLine.getDrawnBalance().add(requestedAmount));
         creditLine.setUpdatedAt(LocalDateTime.now());
         creditLineRepository.save(creditLine);
 
-        // 5. Create Loan Disbursement
+        // 5. Create Loan Disbursement with simulated disbursement reference (FR-017)
+        String channel = (requestDto.getDisbursementChannel() != null && !requestDto.getDisbursementChannel().isBlank())
+                ? requestDto.getDisbursementChannel().trim().toUpperCase()
+                : "GCASH";
+        String account = (requestDto.getDisbursementAccount() != null && !requestDto.getDisbursementAccount().isBlank())
+                ? requestDto.getDisbursementAccount().trim()
+                : (user.getPhoneNumber() != null ? user.getPhoneNumber() : user.getEmail());
+        String disbRef = "DISB-" + Year.now().getValue() + "-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
+
         LoanDisbursement loan = new LoanDisbursement();
         loan.setUser(user);
         loan.setPrincipalAmount(requestedAmount);
-        loan.setInstallmentTermMonths(termMonths);
-        loan.setRepaymentFrequency(frequency);
-        loan.setMonthlyInterestRate(monthlyRate);
-        loan.setTotalInterestAmount(totalInterest);
-        loan.setProcessingFee(processingFee);
-        loan.setTotalRepaymentAmount(totalRepayment);
-        loan.setOutstandingBalance(totalRepayment);
+        loan.setInstallmentTermMonths(sim.getInstallmentTermMonths());
+        loan.setRepaymentFrequency(sim.getRepaymentFrequency());
+        loan.setMonthlyInterestRate(sim.getMonthlyInterestRate());
+        loan.setTotalInterestAmount(sim.getTotalInterestAmount());
+        loan.setProcessingFee(sim.getProcessingFee());
+        loan.setTotalRepaymentAmount(sim.getTotalRepaymentAmount());
+        loan.setOutstandingBalance(sim.getTotalRepaymentAmount());
         loan.setStatus("ACTIVE");
-        loan.setLoanPurpose(requestDto.getLoanPurpose() != null ? requestDto.getLoanPurpose() : "Personal / Emergency Cash Advance");
+        loan.setLoanPurpose(requestDto.getLoanPurpose() != null && !requestDto.getLoanPurpose().isBlank()
+                ? requestDto.getLoanPurpose().trim()
+                : "Personal / Emergency Cash Advance");
+        loan.setDisbursementChannel(channel);
+        loan.setDisbursementAccount(account);
+        loan.setDisbursementReference(disbRef);
         loan.setDisbursedAt(LocalDateTime.now());
 
-        // 6. Generate Amortization Schedule
-        int totalInstallments = "BI_WEEKLY".equals(frequency) ? termMonths * 2 : termMonths;
-        BigDecimal installmentTotal = totalRepayment.divide(BigDecimal.valueOf(totalInstallments), 2, RoundingMode.HALF_UP);
-        BigDecimal installmentPrincipal = requestedAmount.divide(BigDecimal.valueOf(totalInstallments), 2, RoundingMode.HALF_UP);
-        BigDecimal installmentInterest = totalInterest.divide(BigDecimal.valueOf(totalInstallments), 2, RoundingMode.HALF_UP);
-
-        LocalDate startDate = LocalDate.now();
-        for (int i = 1; i <= totalInstallments; i++) {
+        // 6. Generate Binding Amortization Schedule (FR-016: UNPAID state)
+        for (LoanSimulationResponse.SimulatedInstallment row : sim.getSchedule()) {
             AmortizationSchedule schedule = new AmortizationSchedule();
-            schedule.setInstallmentNumber(i);
-            if ("BI_WEEKLY".equals(frequency)) {
-                schedule.setDueDate(startDate.plusDays(i * 15L));
-            } else {
-                schedule.setDueDate(startDate.plusMonths(i));
-            }
-            schedule.setPrincipalDue(installmentPrincipal);
-            schedule.setInterestDue(installmentInterest);
-            schedule.setTotalDue(installmentTotal);
+            schedule.setInstallmentNumber(row.getInstallmentNumber());
+            schedule.setDueDate(row.getDueDate());
+            schedule.setPrincipalDue(row.getPrincipalDue());
+            schedule.setInterestDue(row.getInterestDue());
+            schedule.setFeeDue(row.getFeeDue());
+            schedule.setRemainingPrincipalBalance(row.getRemainingPrincipalBalance());
+            schedule.setTotalDue(row.getTotalDue());
             schedule.setAmountPaid(BigDecimal.ZERO);
-            schedule.setStatus("PENDING");
+            schedule.setStatus("UNPAID");
             loan.addInstallment(schedule);
         }
 
         LoanDisbursement savedLoan = loanDisbursementRepository.save(loan);
+        savedLoan.setLoanReferenceNo(String.format("UNL-%d-%04d", Year.now().getValue(), savedLoan.getId()));
+        savedLoan = loanDisbursementRepository.save(savedLoan);
 
-        auditLogService.log(
+        auditLogService.logChange(
                 "LOAN_DISBURSED",
                 borrowerEmail,
                 borrowerEmail,
-                "Disbursed loan of PHP " + requestedAmount + " (" + frequency + ", " + termMonths + " mos). Remaining available limit: PHP " + creditLine.getAvailableBalance(),
+                "Disbursed loan " + savedLoan.getLoanReferenceNo() + " of PHP " + requestedAmount + " via " + channel + " (" + disbRef + ").",
+                "Available: PHP " + priorAvailable,
+                "Available: PHP " + creditLine.getAvailableBalance(),
+                "LOAN_DISBURSEMENT",
                 ipAddress
         );
 
@@ -176,9 +243,9 @@ public class LendingService {
                 user.getFirstName(),
                 savedLoan.getId(),
                 requestedAmount,
-                totalRepayment,
-                frequency,
-                totalInstallments
+                sim.getTotalRepaymentAmount(),
+                sim.getRepaymentFrequency(),
+                sim.getTotalInstallments()
         );
 
         return savedLoan;
@@ -270,18 +337,47 @@ public class LendingService {
         if (paymentAmount == null || paymentAmount.compareTo(BigDecimal.ZERO) <= 0) {
             throw new IllegalArgumentException("Payment amount must be greater than zero.");
         }
+        paymentAmount = paymentAmount.setScale(2, RoundingMode.HALF_EVEN);
 
         CreditLine creditLine = creditLineRepository.findByUserId(user.getId())
                 .orElseThrow(() -> new RuntimeException("Credit Line not found for user."));
 
-        // If specific installment selected, mark it paid
+        BigDecimal principalCredited = BigDecimal.ZERO;
+        BigDecimal interestCredited = BigDecimal.ZERO;
+        BigDecimal feeCredited = BigDecimal.ZERO;
+        BigDecimal penaltyCredited = BigDecimal.ZERO;
+
         if (installmentId != null) {
             AmortizationSchedule installment = amortizationScheduleRepository.findById(installmentId)
                     .orElse(null);
             if (installment != null && installment.getLoan().getId().equals(loan.getId())) {
-                BigDecimal updatedPaid = installment.getAmountPaid().add(paymentAmount);
+                BigDecimal alreadyPaid = installment.getAmountPaid() != null ? installment.getAmountPaid() : BigDecimal.ZERO;
+                BigDecimal penalty = installment.getPenaltyFee();
+                BigDecimal fullRequired = installment.getTotalDue().add(penalty);
+                BigDecimal updatedPaid = alreadyPaid.add(paymentAmount);
+
+                // Allocate payment portion: penalty -> fee -> interest -> principal (FR-021 exact principal tracking)
+                BigDecimal remainingToAllocate = paymentAmount;
+                BigDecimal unpaidPenalty = penalty.subtract(alreadyPaid).max(BigDecimal.ZERO);
+                penaltyCredited = remainingToAllocate.min(unpaidPenalty);
+                remainingToAllocate = remainingToAllocate.subtract(penaltyCredited);
+
+                BigDecimal feeDue = installment.getFeeDue();
+                BigDecimal paidPastPenalty = alreadyPaid.subtract(penalty).max(BigDecimal.ZERO);
+                BigDecimal unpaidFee = feeDue.subtract(paidPastPenalty).max(BigDecimal.ZERO);
+                feeCredited = remainingToAllocate.min(unpaidFee);
+                remainingToAllocate = remainingToAllocate.subtract(feeCredited);
+
+                BigDecimal paidPastFee = paidPastPenalty.subtract(feeDue).max(BigDecimal.ZERO);
+                BigDecimal unpaidInterest = installment.getInterestDue().subtract(paidPastFee).max(BigDecimal.ZERO);
+                interestCredited = remainingToAllocate.min(unpaidInterest);
+                remainingToAllocate = remainingToAllocate.subtract(interestCredited);
+
+                BigDecimal paidPastInterest = paidPastFee.subtract(installment.getInterestDue()).max(BigDecimal.ZERO);
+                BigDecimal unpaidPrincipal = installment.getPrincipalDue().subtract(paidPastInterest).max(BigDecimal.ZERO);
+                principalCredited = remainingToAllocate.min(unpaidPrincipal);
+
                 installment.setAmountPaid(updatedPaid);
-                BigDecimal fullRequired = installment.getTotalDue().add(installment.getPenaltyFee());
                 if (updatedPaid.compareTo(fullRequired) >= 0) {
                     installment.setStatus("PAID");
                     installment.setPaidAt(LocalDateTime.now());
@@ -290,26 +386,36 @@ public class LendingService {
                 }
                 amortizationScheduleRepository.save(installment);
             }
+        } else {
+            // Ad-hoc loan payment: credit up to remaining drawn balance capped by payment
+            principalCredited = paymentAmount.min(creditLine.getDrawnBalance());
         }
 
         // Deduct from outstanding loan balance
+        String priorLoanStatus = loan.getStatus();
         BigDecimal newOutstanding = loan.getOutstandingBalance().subtract(paymentAmount);
         if (newOutstanding.compareTo(BigDecimal.ZERO) <= 0) {
             loan.setOutstandingBalance(BigDecimal.ZERO);
             loan.setStatus("PAID");
         } else {
             loan.setOutstandingBalance(newOutstanding);
+            boolean hasOverdue = loan.getInstallments().stream()
+                    .anyMatch(s -> "OVERDUE".equalsIgnoreCase(s.getStatus()));
+            if (!hasOverdue && "OVERDUE".equalsIgnoreCase(loan.getStatus())) {
+                loan.setStatus("ACTIVE");
+            }
         }
         loanDisbursementRepository.save(loan);
 
-        // REVOLVING CREDIT REPLENISHMENT:
-        BigDecimal principalReplenished = paymentAmount.min(creditLine.getDrawnBalance());
-        creditLine.setAvailableBalance(creditLine.getAvailableBalance().add(principalReplenished).min(creditLine.getApprovedCreditLimit()));
+        // FR-021: REVOLVING CREDIT REPLENISHMENT strictly by principal portion paid
+        BigDecimal principalReplenished = principalCredited.min(creditLine.getDrawnBalance()).max(BigDecimal.ZERO);
+        BigDecimal priorAvailable = creditLine.getAvailableBalance();
+        creditLine.setAvailableBalance(priorAvailable.add(principalReplenished).min(creditLine.getApprovedCreditLimit()));
         creditLine.setDrawnBalance(creditLine.getDrawnBalance().subtract(principalReplenished).max(BigDecimal.ZERO));
         creditLine.setUpdatedAt(LocalDateTime.now());
         creditLineRepository.save(creditLine);
 
-        // Record Payment Transaction
+        // Record Payment Transaction (Double-entry split)
         PaymentTransaction tx = new PaymentTransaction(
                 user,
                 loan,
@@ -318,16 +424,36 @@ public class LendingService {
                 paymentMethod,
                 txRef
         );
+        tx.setPrincipalCredited(principalReplenished);
+        tx.setInterestCredited(interestCredited);
+        tx.setFeeCredited(feeCredited);
+        tx.setPenaltyCredited(penaltyCredited);
         paymentTransactionRepository.save(tx);
 
         String borrowerEmail = user.getEmail();
-        auditLogService.log(
+        auditLogService.logChange(
                 "PAYMENT_RECONCILED",
                 borrowerEmail,
                 borrowerEmail,
-                "Digital repayment of PHP " + paymentAmount + " via " + paymentMethod + ". Replenished available credit limit to PHP " + creditLine.getAvailableBalance(),
+                "Repayment of PHP " + paymentAmount + " via " + paymentMethod + " (Principal credited: PHP " + principalReplenished + ").",
+                "Available: PHP " + priorAvailable,
+                "Available: PHP " + creditLine.getAvailableBalance(),
+                "PAYMENT_TRANSACTION",
                 ipAddress
         );
+
+        if (!priorLoanStatus.equalsIgnoreCase(loan.getStatus())) {
+            auditLogService.logChange(
+                    "LOAN_STATUS_CHANGED",
+                    "SYSTEM_ENGINE",
+                    borrowerEmail,
+                    "Loan #" + loan.getId() + " status updated upon payment.",
+                    priorLoanStatus,
+                    loan.getStatus(),
+                    "LOAN_DISBURSEMENT",
+                    ipAddress
+            );
+        }
 
         // FR-026: Restore ACTIVE status if borrower has no remaining OVERDUE installments
         if (("DELINQUENT".equalsIgnoreCase(user.getAccountStatus()) || "DELINQUENT".equalsIgnoreCase(creditLine.getStatus()))
@@ -337,11 +463,14 @@ public class LendingService {
             creditLine.setStatus("ACTIVE");
             creditLine.setUpdatedAt(LocalDateTime.now());
             creditLineRepository.save(creditLine);
-            auditLogService.log(
+            auditLogService.logChange(
                     "DELINQUENCY_CLEARED",
                     borrowerEmail,
                     borrowerEmail,
                     "All overdue installments settled. Borrower profile and credit line restored to ACTIVE.",
+                    "DELINQUENT",
+                    "ACTIVE",
+                    "CREDIT_LINE",
                     ipAddress
             );
         }
@@ -351,7 +480,7 @@ public class LendingService {
             evaluateDynamicCreditLimitUpgrade(user, creditLine, ipAddress);
         }
 
-        // FR-027: Automated transactional email receipt via Brevo
+        // FR-027: Automated transactional email receipt via Brevo (NFR-R3: non-fatal if mail fails)
         brevoEmailService.sendPaymentReceiptEmail(
                 user.getEmail(),
                 user.getFirstName(),
@@ -370,19 +499,15 @@ public class LendingService {
                 creditLine.getAvailableBalance(),
                 creditLine.getDrawnBalance(),
                 loan.getOutstandingBalance(),
-                "Payment successfully reconciled! Your revolving credit limit has been instantly replenished by PHP " + principalReplenished + ".",
+                "Payment successfully reconciled! Principal portion of PHP " + principalReplenished + " has been restored to your revolving credit limit.",
                 true
         );
     }
 
-    /**
-     * FR-013: Automatically increases a borrower's assigned credit limit by CREDIT_LIMIT_UPGRADE_PERCENT
-     * (default 10%) upon the successful, on-time completion of two consecutive installment loans.
-     */
     private void evaluateDynamicCreditLimitUpgrade(User user, CreditLine creditLine, String ipAddress) {
         List<LoanDisbursement> userLoans = loanDisbursementRepository.findByUserIdOrderByDisbursedAtDesc(user.getId());
         List<LoanDisbursement> paidLoans = userLoans.stream()
-                .filter(l -> "PAID".equalsIgnoreCase(l.getStatus()))
+                .filter(l -> "PAID".equalsIgnoreCase(l.getStatus()) || "FULLY_SETTLED".equalsIgnoreCase(l.getStatus()))
                 .toList();
 
         if (paidLoans.size() < 2 || paidLoans.size() % 2 != 0) {
@@ -399,17 +524,11 @@ public class LendingService {
             return;
         }
 
-        BigDecimal upgradePct = systemParameterRepository.findByParamKey("CREDIT_LIMIT_UPGRADE_PERCENT")
-                .map(p -> {
-                    try { return new BigDecimal(p.getParamValue().trim()); }
-                    catch (Exception e) { return new BigDecimal("0.10"); }
-                }).orElse(new BigDecimal("0.10"));
-
+        BigDecimal upgradePct = getDecimalParam("CREDIT_LIMIT_UPGRADE_PERCENT", new BigDecimal("0.10"));
         BigDecimal oldLimit = creditLine.getApprovedCreditLimit();
         BigDecimal increase = oldLimit.multiply(upgradePct);
-        // Round increase to nearest PHP 500.00 (minimum PHP 500.00)
         BigDecimal roundedIncrease = BigDecimal.valueOf(Math.max(500.0, Math.round(increase.doubleValue() / 500.0) * 500.0))
-                .setScale(2, RoundingMode.HALF_UP);
+                .setScale(2, RoundingMode.HALF_EVEN);
         BigDecimal newLimit = oldLimit.add(roundedIncrease);
 
         creditLine.setApprovedCreditLimit(newLimit);
@@ -417,11 +536,14 @@ public class LendingService {
         creditLine.setUpdatedAt(LocalDateTime.now());
         creditLineRepository.save(creditLine);
 
-        auditLogService.log(
+        auditLogService.logChange(
                 "CREDIT_LIMIT_AUTO_UPGRADED",
                 "SYSTEM_ENGINE",
                 user.getEmail(),
-                "Auto-upgraded credit limit from PHP " + oldLimit + " to PHP " + newLimit + " after 2 consecutive on-time paid loans.",
+                "Auto-upgraded credit limit after 2 consecutive on-time paid loans.",
+                "PHP " + oldLimit,
+                "PHP " + newLimit,
+                "CREDIT_LINE",
                 ipAddress
         );
 
@@ -435,35 +557,26 @@ public class LendingService {
     }
 
     public Map<String, Object> getLoanConfig() {
-        BigDecimal monthlyRate = systemParameterRepository.findByParamKey("MONTHLY_INTEREST_RATE")
-                .map(p -> {
-                    try { return new BigDecimal(p.getParamValue().trim()); }
-                    catch (Exception e) { return new BigDecimal("0.02"); }
-                }).orElse(new BigDecimal("0.02"));
-
-        BigDecimal minLoanAmount = systemParameterRepository.findByParamKey("MIN_LOAN_AMOUNT")
-                .map(p -> {
-                    try { return new BigDecimal(p.getParamValue().trim()); }
-                    catch (Exception e) { return new BigDecimal("1000.00"); }
-                }).orElse(new BigDecimal("1000.00"));
-
+        BigDecimal monthlyRate = getDecimalParam("MONTHLY_INTEREST_RATE", new BigDecimal("0.02"));
+        BigDecimal processingFeeRate = getDecimalParam("PROCESSING_FEE_RATE", new BigDecimal("0.015"));
+        BigDecimal minLoanAmount = getDecimalParam("MIN_LOAN_AMOUNT", new BigDecimal("1000.00"));
         int gracePeriodDays = systemParameterRepository.findByParamKey("GRACE_PERIOD_DAYS")
                 .map(p -> {
                     try { return Integer.parseInt(p.getParamValue().trim()); }
                     catch (Exception e) { return 3; }
                 }).orElse(3);
-
-        BigDecimal dailyPenaltyRate = systemParameterRepository.findByParamKey("DAILY_LATE_PENALTY_RATE")
-                .map(p -> {
-                    try { return new BigDecimal(p.getParamValue().trim()); }
-                    catch (Exception e) { return new BigDecimal("0.005"); }
-                }).orElse(new BigDecimal("0.005"));
+        BigDecimal dailyPenaltyRate = getDecimalParam("DAILY_LATE_PENALTY_RATE", new BigDecimal("0.005"));
+        BigDecimal fixedLateFee = getDecimalParam("FIXED_LATE_FEE", new BigDecimal("150.00"));
+        BigDecimal latePenaltyRate = getDecimalParam("LATE_PENALTY_RATE", new BigDecimal("0.05"));
 
         Map<String, Object> cfg = new HashMap<>();
         cfg.put("monthlyInterestRate", monthlyRate);
+        cfg.put("processingFeeRate", processingFeeRate);
         cfg.put("minLoanAmount", minLoanAmount);
         cfg.put("gracePeriodDays", gracePeriodDays);
         cfg.put("dailyLatePenaltyRate", dailyPenaltyRate);
+        cfg.put("fixedLateFee", fixedLateFee);
+        cfg.put("latePenaltyRate", latePenaltyRate);
         return cfg;
     }
 }

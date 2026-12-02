@@ -18,6 +18,8 @@ public interface LoanDisbursementRepository extends JpaRepository<LoanDisburseme
     @Query("SELECT COALESCE(SUM(l.principalAmount), 0) FROM LoanDisbursement l")
     BigDecimal sumTotalDisbursedPrincipal();
 
-    @Query("SELECT COALESCE(SUM(l.outstandingBalance), 0) FROM LoanDisbursement l WHERE l.status = 'ACTIVE'")
+    @Query("SELECT COALESCE(SUM(l.outstandingBalance), 0) FROM LoanDisbursement l WHERE l.status IN ('ACTIVE', 'OVERDUE')")
     BigDecimal sumTotalOutstandingBalance();
+
+    long countByStatusIn(List<String> statuses);
 }

@@ -19,6 +19,10 @@ public class LoanRequestDto {
 
     private String loanPurpose;
 
+    private String disbursementChannel; // GCASH, MAYA, BANK_TRANSFER
+
+    private String disbursementAccount;
+
     public LoanRequestDto() {
     }
 
@@ -52,5 +56,21 @@ public class LoanRequestDto {
 
     public void setLoanPurpose(String loanPurpose) {
         this.loanPurpose = loanPurpose;
+    }
+
+    public String getDisbursementChannel() {
+        return disbursementChannel;
+    }
+
+    public void setDisbursementChannel(String disbursementChannel) {
+        this.disbursementChannel = disbursementChannel;
+    }
+
+    public String getDisbursementAccount() {
+        return disbursementAccount;
+    }
+
+    public void setDisbursementAccount(String disbursementAccount) {
+        this.disbursementAccount = disbursementAccount;
     }
 }

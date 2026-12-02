@@ -14,14 +14,24 @@ public class KycSubmissionDto {
     @NotBlank(message = "ID document image / URL is required")
     private String idDocumentUrl;
 
+    private String idDocumentPublicId;
+
     @NotBlank(message = "Proof of income type is required")
     private String proofOfIncomeType; // PAYSLIP, COE, ITR, BANK_STATEMENT
 
     @NotBlank(message = "Proof of income document image / URL is required")
     private String proofOfIncomeUrl;
 
+    private String proofOfIncomePublicId;
+
     @NotNull(message = "Declared monthly income is required")
     private Double monthlyIncome;
+
+    // Multi-step KYC demographic & employment updates (FR-005)
+    private String dateOfBirth;
+    private String address;
+    private String employmentStatus;
+    private String phoneNumber;
 
     public KycSubmissionDto() {
     }
@@ -72,5 +82,53 @@ public class KycSubmissionDto {
 
     public void setMonthlyIncome(Double monthlyIncome) {
         this.monthlyIncome = monthlyIncome;
+    }
+
+    public String getIdDocumentPublicId() {
+        return idDocumentPublicId;
+    }
+
+    public void setIdDocumentPublicId(String idDocumentPublicId) {
+        this.idDocumentPublicId = idDocumentPublicId;
+    }
+
+    public String getProofOfIncomePublicId() {
+        return proofOfIncomePublicId;
+    }
+
+    public void setProofOfIncomePublicId(String proofOfIncomePublicId) {
+        this.proofOfIncomePublicId = proofOfIncomePublicId;
+    }
+
+    public String getDateOfBirth() {
+        return dateOfBirth;
+    }
+
+    public void setDateOfBirth(String dateOfBirth) {
+        this.dateOfBirth = dateOfBirth;
+    }
+
+    public String getAddress() {
+        return address;
+    }
+
+    public void setAddress(String address) {
+        this.address = address;
+    }
+
+    public String getEmploymentStatus() {
+        return employmentStatus;
+    }
+
+    public void setEmploymentStatus(String employmentStatus) {
+        this.employmentStatus = employmentStatus;
+    }
+
+    public String getPhoneNumber() {
+        return phoneNumber;
+    }
+
+    public void setPhoneNumber(String phoneNumber) {
+        this.phoneNumber = phoneNumber;
     }
 }

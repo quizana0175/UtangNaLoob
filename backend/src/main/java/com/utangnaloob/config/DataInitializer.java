@@ -65,7 +65,10 @@ public class DataInitializer implements CommandLineRunner {
         // 2. Initialize System Financial Parameters
         initSystemParameter("ANNUAL_INTEREST_RATE", "0.24", "Platform annual nominal interest rate (24% p.a.)", "SYSTEM");
         initSystemParameter("MONTHLY_INTEREST_RATE", "0.02", "Platform standard monthly amortized interest rate (2.0% / mo)", "SYSTEM");
+        initSystemParameter("PROCESSING_FEE_RATE", "0.015", "Loan processing fee rate (1.5% of principal, min PHP 150.00)", "SYSTEM");
         initSystemParameter("GRACE_PERIOD_DAYS", "3", "Standard grace period before overdue delinquency penalty kicks in", "SYSTEM");
+        initSystemParameter("FIXED_LATE_FEE", "150.00", "Minimum fixed late fee per overdue installment (PHP)", "SYSTEM");
+        initSystemParameter("LATE_PENALTY_RATE", "0.05", "Overdue installment principal penalty rate (5%)", "SYSTEM");
         initSystemParameter("DAILY_LATE_PENALTY_RATE", "0.005", "Daily overdue delinquency penalty surcharge (0.5% daily)", "SYSTEM");
         initSystemParameter("MIN_LOAN_AMOUNT", "1000.00", "Minimum installment loan drawdown disbursement amount (PHP)", "SYSTEM");
         initSystemParameter("MAX_INITIAL_CREDIT_LIMIT", "50000.00", "Maximum algorithmic revolving credit limit ceiling for first-time applicants (PHP)", "SYSTEM");
@@ -173,6 +176,7 @@ public class DataInitializer implements CommandLineRunner {
             // Seed matching active loan for PHP 7,500 drawn balance with upcoming due reminder
             LoanDisbursement loan = new LoanDisbursement();
             loan.setUser(savedBorrower);
+            loan.setLoanReferenceNo("UNL-2026-0001");
             loan.setPrincipalAmount(new BigDecimal("7500.00"));
             loan.setInstallmentTermMonths(3);
             loan.setRepaymentFrequency("MONTHLY");
@@ -183,6 +187,9 @@ public class DataInitializer implements CommandLineRunner {
             loan.setOutstandingBalance(new BigDecimal("8100.00"));
             loan.setStatus("ACTIVE");
             loan.setLoanPurpose("Home Appliance & Utility Advance");
+            loan.setDisbursementChannel("GCASH");
+            loan.setDisbursementAccount("09170000003");
+            loan.setDisbursementReference("DISB-2026-SEED0001");
             loan.setDisbursedAt(LocalDateTime.now().minusDays(27));
 
             for (int i = 1; i <= 3; i++) {
@@ -191,9 +198,11 @@ public class DataInitializer implements CommandLineRunner {
                 inst.setDueDate(LocalDate.now().plusDays(3L + (i - 1) * 30L));
                 inst.setPrincipalDue(new BigDecimal("2500.00"));
                 inst.setInterestDue(new BigDecimal("150.00"));
+                inst.setFeeDue(new BigDecimal("50.00"));
+                inst.setRemainingPrincipalBalance(BigDecimal.valueOf(7500.00 - (i * 2500.00)));
                 inst.setTotalDue(new BigDecimal("2700.00"));
                 inst.setAmountPaid(BigDecimal.ZERO);
-                inst.setStatus("PENDING");
+                inst.setStatus("UNPAID");
                 loan.addInstallment(inst);
             }
             loanDisbursementRepository.save(loan);
@@ -226,9 +235,9 @@ public class DataInitializer implements CommandLineRunner {
             pendingKyc.setIdDocumentUrl("https://images.unsplash.com/photo-1557804506-669a67965ba0?auto=format&fit=crop&w=600&q=80");
             pendingKyc.setProofOfIncomeType("CERTIFICATE_OF_EMPLOYMENT");
             pendingKyc.setProofOfIncomeUrl("https://images.unsplash.com/photo-1450133064473-71024230f91b?auto=format&fit=crop&w=600&q=80");
-            pendingKyc.setKycStatus("PENDING");
+            pendingKyc.setKycStatus("PENDING_REVIEW");
             pendingKyc.setVerifiedMonthlyIncome(null);
-            pendingKyc.setRecommendedCreditLimit(18000.0); // 40% of 45,000
+            pendingKyc.setRecommendedCreditLimit(11000.0); // 45,000 * 0.30 * 0.80 rounded to 500
             pendingKyc.setSubmittedAt(LocalDateTime.now().minusHours(3));
             kycProfileRepository.save(pendingKyc);
 
@@ -283,6 +292,7 @@ public class DataInitializer implements CommandLineRunner {
 
             LoanDisbursement overdueLoan = new LoanDisbursement();
             overdueLoan.setUser(savedDelinquent);
+            overdueLoan.setLoanReferenceNo("UNL-2026-0002");
             overdueLoan.setPrincipalAmount(new BigDecimal("5000.00"));
             overdueLoan.setInstallmentTermMonths(2);
             overdueLoan.setRepaymentFrequency("MONTHLY");
@@ -293,6 +303,9 @@ public class DataInitializer implements CommandLineRunner {
             overdueLoan.setOutstandingBalance(new BigDecimal("5350.00"));
             overdueLoan.setStatus("ACTIVE");
             overdueLoan.setLoanPurpose("Medical & Emergency Expense");
+            overdueLoan.setDisbursementChannel("MAYA");
+            overdueLoan.setDisbursementAccount("09190000005");
+            overdueLoan.setDisbursementReference("DISB-2026-SEED0002");
             overdueLoan.setDisbursedAt(LocalDateTime.now().minusDays(40));
 
             AmortizationSchedule inst1 = new AmortizationSchedule();
@@ -300,9 +313,11 @@ public class DataInitializer implements CommandLineRunner {
             inst1.setDueDate(LocalDate.now().minusDays(10)); // 10 days past due (> 3 day grace)
             inst1.setPrincipalDue(new BigDecimal("2500.00"));
             inst1.setInterestDue(new BigDecimal("100.00"));
+            inst1.setFeeDue(new BigDecimal("75.00"));
+            inst1.setRemainingPrincipalBalance(new BigDecimal("2500.00"));
             inst1.setTotalDue(new BigDecimal("2675.00"));
             inst1.setAmountPaid(BigDecimal.ZERO);
-            inst1.setStatus("PENDING");
+            inst1.setStatus("UNPAID");
             overdueLoan.addInstallment(inst1);
 
             AmortizationSchedule inst2 = new AmortizationSchedule();
@@ -310,9 +325,11 @@ public class DataInitializer implements CommandLineRunner {
             inst2.setDueDate(LocalDate.now().plusDays(20));
             inst2.setPrincipalDue(new BigDecimal("2500.00"));
             inst2.setInterestDue(new BigDecimal("100.00"));
+            inst2.setFeeDue(new BigDecimal("75.00"));
+            inst2.setRemainingPrincipalBalance(BigDecimal.ZERO);
             inst2.setTotalDue(new BigDecimal("2675.00"));
             inst2.setAmountPaid(BigDecimal.ZERO);
-            inst2.setStatus("PENDING");
+            inst2.setStatus("UNPAID");
             overdueLoan.addInstallment(inst2);
 
             loanDisbursementRepository.save(overdueLoan);

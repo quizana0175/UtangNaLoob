@@ -26,6 +26,18 @@ public class PaymentTransaction {
     @Column(nullable = false, precision = 12, scale = 2)
     private BigDecimal amount;
 
+    @Column(name = "principal_credited", precision = 12, scale = 2)
+    private BigDecimal principalCredited = BigDecimal.ZERO;
+
+    @Column(name = "interest_credited", precision = 12, scale = 2)
+    private BigDecimal interestCredited = BigDecimal.ZERO;
+
+    @Column(name = "fee_credited", precision = 12, scale = 2)
+    private BigDecimal feeCredited = BigDecimal.ZERO;
+
+    @Column(name = "penalty_credited", precision = 12, scale = 2)
+    private BigDecimal penaltyCredited = BigDecimal.ZERO;
+
     @Column(name = "payment_method", length = 50, nullable = false)
     private String paymentMethod; // GCASH, MAYA, BANK_CARD, STRIPE, PAYMONGO
 
@@ -90,6 +102,38 @@ public class PaymentTransaction {
 
     public void setAmount(BigDecimal amount) {
         this.amount = amount;
+    }
+
+    public BigDecimal getPrincipalCredited() {
+        return principalCredited != null ? principalCredited : BigDecimal.ZERO;
+    }
+
+    public void setPrincipalCredited(BigDecimal principalCredited) {
+        this.principalCredited = principalCredited;
+    }
+
+    public BigDecimal getInterestCredited() {
+        return interestCredited != null ? interestCredited : BigDecimal.ZERO;
+    }
+
+    public void setInterestCredited(BigDecimal interestCredited) {
+        this.interestCredited = interestCredited;
+    }
+
+    public BigDecimal getFeeCredited() {
+        return feeCredited != null ? feeCredited : BigDecimal.ZERO;
+    }
+
+    public void setFeeCredited(BigDecimal feeCredited) {
+        this.feeCredited = feeCredited;
+    }
+
+    public BigDecimal getPenaltyCredited() {
+        return penaltyCredited != null ? penaltyCredited : BigDecimal.ZERO;
+    }
+
+    public void setPenaltyCredited(BigDecimal penaltyCredited) {
+        this.penaltyCredited = penaltyCredited;
     }
 
     public String getPaymentMethod() {

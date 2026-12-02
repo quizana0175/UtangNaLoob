@@ -35,8 +35,18 @@ Open a terminal in `backend/` and execute:
 mvn spring-boot:run
 
 # Or run with the standalone H2/embedded PostgreSQL-compatible profile
-mvn spring-boot:run -Dspring-boot.run.profiles=h2
+mvn -Dspring-boot.run.profiles=h2 spring-boot:run
 ```
+
+To run with Supabase from PowerShell, enter the database password when prompted, then start Spring Boot:
+
+```powershell
+$securePassword = Read-Host "Supabase database password" -AsSecureString
+$env:SUPABASE_DB_PASSWORD = [System.Net.NetworkCredential]::new("", $securePassword).Password
+mvn -Dspring-boot.run.profiles=supabase spring-boot:run
+```
+
+The Supabase profile uses the direct PostgreSQL connection with SSL. `SUPABASE_DB_URL` and `SUPABASE_DB_USER` can override the URL and username if needed. After stopping the backend, clear the password from the current terminal with `Remove-Item Env:SUPABASE_DB_PASSWORD`. Do not put database credentials in source files or commit them.
 
 The REST API will be available at: `http://localhost:8080/api`
 

@@ -31,6 +31,12 @@ public class AmortizationSchedule {
     @Column(name = "interest_due", nullable = false, precision = 12, scale = 2)
     private BigDecimal interestDue;
 
+    @Column(name = "fee_due", precision = 12, scale = 2)
+    private BigDecimal feeDue = BigDecimal.ZERO;
+
+    @Column(name = "remaining_principal_balance", precision = 12, scale = 2)
+    private BigDecimal remainingPrincipalBalance = BigDecimal.ZERO;
+
     @Column(name = "total_due", nullable = false, precision = 12, scale = 2)
     private BigDecimal totalDue;
 
@@ -41,7 +47,7 @@ public class AmortizationSchedule {
     private BigDecimal penaltyFee = BigDecimal.ZERO;
 
     @Column(length = 30, nullable = false)
-    private String status = "PENDING"; // PENDING, PAID, OVERDUE
+    private String status = "UNPAID"; // UNPAID, PENDING, PARTIALLY_PAID, PAID, OVERDUE
 
     @Column(name = "paid_at")
     private LocalDateTime paidAt;
@@ -95,6 +101,22 @@ public class AmortizationSchedule {
 
     public void setInterestDue(BigDecimal interestDue) {
         this.interestDue = interestDue;
+    }
+
+    public BigDecimal getFeeDue() {
+        return feeDue != null ? feeDue : BigDecimal.ZERO;
+    }
+
+    public void setFeeDue(BigDecimal feeDue) {
+        this.feeDue = feeDue;
+    }
+
+    public BigDecimal getRemainingPrincipalBalance() {
+        return remainingPrincipalBalance != null ? remainingPrincipalBalance : BigDecimal.ZERO;
+    }
+
+    public void setRemainingPrincipalBalance(BigDecimal remainingPrincipalBalance) {
+        this.remainingPrincipalBalance = remainingPrincipalBalance;
     }
 
     public BigDecimal getTotalDue() {

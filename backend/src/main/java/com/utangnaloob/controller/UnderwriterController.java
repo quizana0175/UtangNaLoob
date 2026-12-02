@@ -1,6 +1,7 @@
 package com.utangnaloob.controller;
 
 import com.utangnaloob.dto.AuditLogDto;
+import com.utangnaloob.dto.CreditLimitOverrideDto;
 import com.utangnaloob.dto.KycReviewDto;
 import com.utangnaloob.dto.MessageResponse;
 import com.utangnaloob.dto.UserProfileResponse;
@@ -62,5 +63,26 @@ public class UnderwriterController {
     @PostMapping("/delinquencies/run-check")
     public ResponseEntity<Map<String, Object>> runDelinquencyCheck() {
         return ResponseEntity.ok(delinquencyService.evaluateOverdueAndPenalties());
+    }
+
+    @GetMapping("/borrowers")
+    public ResponseEntity<List<UserProfileResponse>> getVerifiedBorrowers() {
+        return ResponseEntity.ok(kycService.getVerifiedBorrowers());
+    }
+
+    @PostMapping("/credit-limit/{userId}")
+    public ResponseEntity<MessageResponse> overrideCreditLimit(
+            @PathVariable Long userId,
+            @Valid @RequestBody CreditLimitOverrideDto overrideDto,
+            Authentication authentication,
+            HttpServletRequest request) {
+        return ResponseEntity.ok(kycService.overrideCreditLimit(
+                userId, overrideDto, authentication.getName(), request.getRemoteAddr()));
+    }
+
+    @PostMapping("/reminders/dispatch")
+    public ResponseEntity<Map<String, Object>> dispatchReminders() {
+        int sent = delinquencyService.dispatchDueDateReminders();
+        return ResponseEntity.ok(Map.of("remindersDispatched", sent));
     }
 }

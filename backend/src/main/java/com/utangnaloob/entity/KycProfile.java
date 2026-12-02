@@ -24,14 +24,20 @@ public class KycProfile {
     @Column(length = 500)
     private String idDocumentUrl;
 
+    @Column(length = 255)
+    private String idDocumentPublicId;
+
     @Column(length = 50)
     private String proofOfIncomeType; // PAYSLIP, CERTIFICATE_OF_EMPLOYMENT, ITR, BANK_STATEMENT
 
     @Column(length = 500)
     private String proofOfIncomeUrl;
 
+    @Column(length = 255)
+    private String proofOfIncomePublicId;
+
     @Column(length = 30, nullable = false)
-    private String kycStatus = "PENDING"; // PENDING, VERIFIED, REJECTED, NOT_SUBMITTED
+    private String kycStatus = "UNSUBMITTED"; // UNSUBMITTED, PENDING_REVIEW, VERIFIED, REJECTED
 
     @Column(name = "verified_monthly_income")
     private Double verifiedMonthlyIncome;
@@ -56,7 +62,7 @@ public class KycProfile {
 
     public KycProfile(User user) {
         this.user = user;
-        this.kycStatus = "NOT_SUBMITTED";
+        this.kycStatus = "UNSUBMITTED";
         this.submittedAt = LocalDateTime.now();
     }
 
@@ -101,6 +107,14 @@ public class KycProfile {
         this.idDocumentUrl = idDocumentUrl;
     }
 
+    public String getIdDocumentPublicId() {
+        return idDocumentPublicId;
+    }
+
+    public void setIdDocumentPublicId(String idDocumentPublicId) {
+        this.idDocumentPublicId = idDocumentPublicId;
+    }
+
     public String getProofOfIncomeType() {
         return proofOfIncomeType;
     }
@@ -115,6 +129,14 @@ public class KycProfile {
 
     public void setProofOfIncomeUrl(String proofOfIncomeUrl) {
         this.proofOfIncomeUrl = proofOfIncomeUrl;
+    }
+
+    public String getProofOfIncomePublicId() {
+        return proofOfIncomePublicId;
+    }
+
+    public void setProofOfIncomePublicId(String proofOfIncomePublicId) {
+        this.proofOfIncomePublicId = proofOfIncomePublicId;
     }
 
     public String getKycStatus() {

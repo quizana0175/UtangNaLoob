@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { authApi, getAuthToken, getStoredUser, setAuthToken, setStoredUser, removeAuth } from '../services/api';
+import { authApi, getAuthToken, getStoredUser, setAuthToken, setRefreshToken, setStoredUser, removeAuth } from '../services/api';
 
 const AuthContext = createContext(null);
 
@@ -39,6 +39,9 @@ export const AuthProvider = ({ children }) => {
     const res = await authApi.login(credentials);
     setToken(res.token);
     setAuthToken(res.token);
+    if (res.refreshToken) {
+      setRefreshToken(res.refreshToken);
+    }
 
     const userObj = {
       id: res.id,

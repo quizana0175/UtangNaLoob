@@ -5,6 +5,7 @@ import java.util.List;
 public class AuthResponse {
 
     private String token;
+    private String refreshToken;
     private String type = "Bearer";
     private Long id;
     private String email;
@@ -26,12 +27,25 @@ public class AuthResponse {
         this.roles = roles;
     }
 
+    public AuthResponse(String token, String refreshToken, Long id, String email, String firstName, String lastName, String accountStatus, List<String> roles) {
+        this(token, id, email, firstName, lastName, accountStatus, roles);
+        this.refreshToken = refreshToken;
+    }
+
     public String getToken() {
         return token;
     }
 
     public void setToken(String token) {
         this.token = token;
+    }
+
+    public String getRefreshToken() {
+        return refreshToken;
+    }
+
+    public void setRefreshToken(String refreshToken) {
+        this.refreshToken = refreshToken;
     }
 
     public String getType() {
