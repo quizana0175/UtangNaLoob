@@ -38,21 +38,30 @@ export default function UnderwriterDashboard() {
   const [overrideForm, setOverrideForm] = useState({ newCreditLimit: '', justification: '' });
   const [actionMsg, setActionMsg] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const [runningJob, setRunningJob] = useState(null);
+  const [loadError, setLoadError] = useState('');
 
   const loadAll = async () => {
+    setLoadError('');
+    const failures = [];
+    const safe = (label, promise) => promise.catch((err) => {
+      failures.push(`${label}: ${err.message}`);
+      return [];
+    });
     try {
       const [q, b, d, pl] = await Promise.all([
-        underwriterApi.getQueue().catch(() => []),
-        underwriterApi.getVerifiedBorrowers().catch(() => []),
-        underwriterApi.getDelinquencies().catch(() => []),
-        underwriterApi.getPenaltyLogs().catch(() => [])
+        safe('KYC queue', underwriterApi.getQueue()),
+        safe('Borrowers', underwriterApi.getVerifiedBorrowers()),
+        safe('Delinquencies', underwriterApi.getDelinquencies()),
+        safe('Penalty logs', underwriterApi.getPenaltyLogs())
       ]);
       setQueue(Array.isArray(q) ? q : []);
       setBorrowers(Array.isArray(b) ? b : []);
       setDelinquencies(Array.isArray(d) ? d : []);
       setPenaltyLogs(Array.isArray(pl) ? pl : []);
-    } catch (err) {
-      console.error('Failed to load underwriter console data:', err);
+      if (failures.length) {
+        setLoadError(`Some data could not be loaded. ${failures.join(' · ')}`);
+      }
     } finally {
       setLoading(false);
     }
@@ -81,6 +90,11 @@ export default function UnderwriterDashboard() {
       setActionMsg({ type: 'error', text: 'An itemized rejection reason is required when rejecting KYC.' });
       return;
     }
+    const name = `${selectedApplicant.firstName || ''} ${selectedApplicant.lastName || ''}`.trim() || selectedApplicant.email;
+    const confirmText = reviewForm.decision === 'REJECTED'
+      ? `Reject the KYC submission of ${name}? This decision is final and the borrower will be notified.`
+      : `Approve ${name} with a credit limit of PHP ${Number(reviewForm.approvedCreditLimit || 0).toLocaleString()}?`;
+    if (!window.confirm(confirmText)) return;
 
     setSubmitting(true);
     setActionMsg(null);
@@ -106,6 +120,9 @@ export default function UnderwriterDashboard() {
   const handleOverrideSubmit = async (e) => {
     e.preventDefault();
     if (!overrideTarget) return;
+    if (!window.confirm(`Change the credit limit to PHP ${Number(overrideForm.newCreditLimit || 0).toLocaleString()}? This is recorded in the audit log.`)) {
+      return;
+    }
     setSubmitting(true);
     setActionMsg(null);
     try {
@@ -124,7 +141,9 @@ export default function UnderwriterDashboard() {
   };
 
   const handleRunDelinquencyCheck = async () => {
+    if (runningJob) return;
     setActionMsg(null);
+    setRunningJob('delinquency');
     try {
       const res = await underwriterApi.runDelinquencyCheck();
       setActionMsg({
@@ -134,11 +153,15 @@ export default function UnderwriterDashboard() {
       await loadAll();
     } catch (err) {
       setActionMsg({ type: 'error', text: err.message });
+    } finally {
+      setRunningJob(null);
     }
   };
 
   const handleDispatchReminders = async () => {
+    if (runningJob) return;
     setActionMsg(null);
+    setRunningJob('reminders');
     try {
       const res = await underwriterApi.dispatchReminders();
       setActionMsg({
@@ -147,6 +170,8 @@ export default function UnderwriterDashboard() {
       });
     } catch (err) {
       setActionMsg({ type: 'error', text: err.message });
+    } finally {
+      setRunningJob(null);
     }
   };
 
@@ -159,7 +184,7 @@ export default function UnderwriterDashboard() {
             <h1 className="text-2xl sm:text-3xl font-extrabold text-white">
               Underwriting &amp; Credit Risk Console
             </h1>
-            <span className="text-xs px-2.5 py-1 rounded-full font-semibold border bg-blue-500/10 text-blue-400 border-blue-500/30">
+            <span className="text-xs px-2.5 py-1 rounded font-semibold border bg-blue-500/10 text-blue-400 border-blue-500/30">
               Loan Officer
             </span>
           </div>
@@ -207,6 +232,13 @@ export default function UnderwriterDashboard() {
           Delinquent Accounts &amp; Penalty Logs ({delinquencies.length})
         </button>
       </div>
+
+      {loadError && (
+        <div role="alert" className="p-4 rounded-xl border text-sm bg-rose-500/10 border-rose-500/30 text-rose-300 flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button type="button" onClick={loadAll} className="px-3 py-1 rounded-lg border border-rose-500/40 text-xs">Try again</button>
+        </div>
+      )}
 
       {actionMsg && (
         <div className={`p-4 rounded-xl border text-sm flex items-center space-x-3 ${
@@ -366,15 +398,17 @@ export default function UnderwriterDashboard() {
               <div className="flex flex-wrap gap-2">
                 <button
                   onClick={handleDispatchReminders}
-                  className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold rounded-xl text-xs"
+                  disabled={Boolean(runningJob)}
+                  className="disabled:opacity-50 px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold rounded-xl text-xs"
                 >
-                  Dispatch 3d/1d Reminders
+                  {runningJob === 'reminders' ? 'Sending reminders…' : 'Dispatch 3d/1d Reminders'}
                 </button>
                 <button
                   onClick={handleRunDelinquencyCheck}
-                  className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs"
+                  disabled={Boolean(runningJob)}
+                  className="disabled:opacity-50 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-xl text-xs"
                 >
-                  Run Overdue &amp; Penalty Check
+                  {runningJob === 'delinquency' ? 'Running check…' : <>Run Overdue &amp; Penalty Check</>}
                 </button>
               </div>
             </div>

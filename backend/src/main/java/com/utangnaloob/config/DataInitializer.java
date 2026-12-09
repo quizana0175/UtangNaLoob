@@ -1,5 +1,6 @@
 package com.utangnaloob.config;
 
+import com.utangnaloob.util.AppTime;
 import com.utangnaloob.entity.*;
 import com.utangnaloob.repository.*;
 import com.utangnaloob.service.DelinquencyService;
@@ -71,7 +72,8 @@ public class DataInitializer implements CommandLineRunner {
         initSystemParameter("LATE_PENALTY_RATE", "0.05", "Overdue installment principal penalty rate (5%)", "SYSTEM");
         initSystemParameter("DAILY_LATE_PENALTY_RATE", "0.005", "Daily overdue delinquency penalty surcharge (0.5% daily)", "SYSTEM");
         initSystemParameter("MIN_LOAN_AMOUNT", "1000.00", "Minimum installment loan drawdown disbursement amount (PHP)", "SYSTEM");
-        initSystemParameter("MAX_INITIAL_CREDIT_LIMIT", "50000.00", "Maximum algorithmic revolving credit limit ceiling for first-time applicants (PHP)", "SYSTEM");
+        initSystemParameter("MAX_INITIAL_CREDIT_LIMIT", "10000.00", "Maximum algorithmic revolving credit limit ceiling for first-time applicants (PHP)", "SYSTEM");
+        correctLegacyCreditCap();
         initSystemParameter("MAX_DTI_RATIO", "0.30", "Maximum Debt-to-Income ratio for algorithmic credit limit calculation (30%)", "SYSTEM");
         initSystemParameter("CREDIT_LIMIT_UPGRADE_PERCENT", "0.10", "Automatic credit limit tier increase after 2 consecutive on-time paid loans (10%)", "SYSTEM");
 
@@ -195,7 +197,7 @@ public class DataInitializer implements CommandLineRunner {
             for (int i = 1; i <= 3; i++) {
                 AmortizationSchedule inst = new AmortizationSchedule();
                 inst.setInstallmentNumber(i);
-                inst.setDueDate(LocalDate.now().plusDays(3L + (i - 1) * 30L));
+                inst.setDueDate(AppTime.today().plusDays(3L + (i - 1) * 30L));
                 inst.setPrincipalDue(new BigDecimal("2500.00"));
                 inst.setInterestDue(new BigDecimal("150.00"));
                 inst.setFeeDue(new BigDecimal("50.00"));
@@ -310,7 +312,7 @@ public class DataInitializer implements CommandLineRunner {
 
             AmortizationSchedule inst1 = new AmortizationSchedule();
             inst1.setInstallmentNumber(1);
-            inst1.setDueDate(LocalDate.now().minusDays(10)); // 10 days past due (> 3 day grace)
+            inst1.setDueDate(AppTime.today().minusDays(10)); // 10 days past due (> 3 day grace)
             inst1.setPrincipalDue(new BigDecimal("2500.00"));
             inst1.setInterestDue(new BigDecimal("100.00"));
             inst1.setFeeDue(new BigDecimal("75.00"));
@@ -322,7 +324,7 @@ public class DataInitializer implements CommandLineRunner {
 
             AmortizationSchedule inst2 = new AmortizationSchedule();
             inst2.setInstallmentNumber(2);
-            inst2.setDueDate(LocalDate.now().plusDays(20));
+            inst2.setDueDate(AppTime.today().plusDays(20));
             inst2.setPrincipalDue(new BigDecimal("2500.00"));
             inst2.setInterestDue(new BigDecimal("100.00"));
             inst2.setFeeDue(new BigDecimal("75.00"));
@@ -339,6 +341,16 @@ public class DataInitializer implements CommandLineRunner {
         delinquencyService.evaluateOverdueAndPenalties();
 
         logger.info("Utang na Loob seed data initialization complete.");
+    }
+
+    /** Databases seeded before the SRS Tier 1 cap was applied still hold the old 50,000 default: correct it once. */
+    private void correctLegacyCreditCap() {
+        systemParameterRepository.findByParamKey("MAX_INITIAL_CREDIT_LIMIT")
+                .filter(p -> "50000.00".equals(p.getParamValue()) && "SYSTEM".equals(p.getUpdatedBy()))
+                .ifPresent(p -> {
+                    p.setParamValue("10000.00");
+                    systemParameterRepository.save(p);
+                });
     }
 
     private void initSystemParameter(String key, String value, String description, String updatedBy) {

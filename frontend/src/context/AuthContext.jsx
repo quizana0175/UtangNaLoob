@@ -9,10 +9,19 @@ export const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const handleUnauthorized = () => {
+    // Session expired or revoked: sign out locally, return to the login page and say why.
+    const handleUnauthorized = (event) => {
+      const wasSignedIn = Boolean(getAuthToken() || getStoredUser() || user);
       setUser(null);
       setToken(null);
       removeAuth();
+      if (wasSignedIn || event?.detail?.message) {
+        sessionStorage.setItem('authNotice', event?.detail?.message || 'Your session has expired. Please sign in again.');
+      }
+      const path = window.location.hash.replace('#', '').split('?')[0];
+      if (!['/login', '/register', '/forgot-password', '/reset-password'].includes(path)) {
+        window.location.hash = '/login';
+      }
     };
 
     window.addEventListener('auth:unauthorized', handleUnauthorized);

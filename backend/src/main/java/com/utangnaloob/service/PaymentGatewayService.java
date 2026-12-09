@@ -1,5 +1,8 @@
 package com.utangnaloob.service;
 
+import com.utangnaloob.exception.ConflictException;
+import com.utangnaloob.exception.ExternalServiceException;
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.utangnaloob.dto.CheckoutSessionResponse;
@@ -20,8 +23,6 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.URI;
@@ -46,8 +47,8 @@ public class PaymentGatewayService {
     @Value("${paymongo.secret.key:}")
     private String paymongoSecretKey;
 
-    @Value("${payment.webhook.secret:utangnaloob-sandbox-webhook-secret}")
-    private String webhookSecret;
+    @Value("${stripe.secret.key:}")
+    private String stripeSecretKey;
 
     @Value("${utangnaloob.app.frontendBaseUrl:http://localhost:3000}")
     private String frontendBaseUrl;
@@ -70,32 +71,63 @@ public class PaymentGatewayService {
     @Autowired
     private ObjectMapper objectMapper;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .build();
+    @Autowired
+    private WebhookSignatureService signatureService;
+
+    @Autowired
+    private HttpClient httpClient;
+
+    @Value("${stripe.api.base-url:https://api.stripe.com}")
+    private String stripeApiBaseUrl;
+
+    @Value("${paymongo.api.base-url:https://api.paymongo.com}")
+    private String paymongoApiBaseUrl;
+
+    /** Per-request (read) timeout for calls to the external API. */
+    @Value("${external.http.read-timeout-ms:10000}")
+    private long readTimeoutMs;
 
     @Transactional
     public CheckoutSessionResponse createCheckoutSession(String borrowerEmail, PaymentRequestDto dto) {
         User user = userRepository.findByEmail(borrowerEmail)
-                .orElseThrow(() -> new RuntimeException("User not found: " + borrowerEmail));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
 
         LoanDisbursement loan = loanDisbursementRepository.findById(dto.getLoanId())
-                .orElseThrow(() -> new RuntimeException("Loan not found with id: " + dto.getLoanId()));
+                .orElseThrow(() -> new ResourceNotFoundException("Loan not found with id: " + dto.getLoanId()));
 
         if (!loan.getUser().getId().equals(user.getId())) {
             throw new SecurityException("Unauthorized checkout session request for another user's loan.");
         }
 
+        if ("PAID".equalsIgnoreCase(loan.getStatus())
+                || loan.getOutstandingBalance().compareTo(BigDecimal.ZERO) <= 0) {
+            throw new ConflictException("This loan is already fully paid.");
+        }
         BigDecimal amount = dto.getAmount().setScale(2, RoundingMode.HALF_EVEN);
+        if (amount.compareTo(loan.getOutstandingBalance()) > 0) {
+            throw new IllegalArgumentException("Payment amount (PHP " + amount + ") is more than the outstanding balance (PHP "
+                    + loan.getOutstandingBalance() + ").");
+        }
         if (dto.getInstallmentId() != null) {
             AmortizationSchedule inst = amortizationScheduleRepository.findById(dto.getInstallmentId())
-                    .orElseThrow(() -> new IllegalArgumentException("Installment not found."));
+                    .orElseThrow(() -> new ResourceNotFoundException("Installment not found."));
             if (!inst.getLoan().getId().equals(loan.getId())) {
                 throw new IllegalArgumentException("Installment does not belong to the specified loan.");
             }
             if ("PAID".equalsIgnoreCase(inst.getStatus())) {
-                throw new IllegalStateException("This installment is already marked as PAID.");
+                throw new ConflictException("This installment is already marked as PAID.");
             }
+        }
+
+        String expectedProvider = isStripeConfigured() ? "STRIPE_API" : isPaymongoConfigured() ? "PAYMONGO_API" : "PAYMONGO_SANDBOX";
+        Optional<CheckoutSession> open = checkoutSessionRepository
+                .findFirstByUserIdAndLoanIdAndInstallmentIdAndStatusAndExpiresAtAfterOrderByCreatedAtDesc(
+                        user.getId(), loan.getId(), dto.getInstallmentId(), "PENDING", LocalDateTime.now());
+        if (open.isPresent() && open.get().getAmount().compareTo(amount) == 0
+                && expectedProvider.equals(open.get().getProvider())) {
+            logger.info("Reusing open checkout session {} for loan {} installment {}",
+                    open.get().getSessionId(), loan.getId(), dto.getInstallmentId());
+            return toResponse(open.get());
         }
 
         String sessionId = "cs_" + UUID.randomUUID().toString().replace("-", "").substring(0, 20);
@@ -103,7 +135,21 @@ public class PaymentGatewayService {
         String checkoutUrl = "#/checkout/" + sessionId;
         String provider = "PAYMONGO_SANDBOX";
 
-        if (paymongoSecretKey != null && !paymongoSecretKey.isBlank()) {
+        if (isStripeConfigured()) {
+            // No fallback to the internal sandbox when a real gateway is configured: a sandbox
+            // session would let a borrower mark an installment paid without paying.
+            try {
+                Map<String, Object> stripeResult = createStripeCheckoutSession(
+                        sessionId, user, loan, dto.getInstallmentId(), amount);
+                checkoutUrl = (String) stripeResult.get("checkoutUrl");
+                sessionId = (String) stripeResult.get("stripeSessionId");
+                provider = "STRIPE_API";
+                method = "CARD";
+            } catch (Exception e) {
+                logger.error("Stripe checkout session creation failed: {}", e.toString());
+                throw new ExternalServiceException("Stripe", "The payment gateway is unavailable right now. Please try again in a few minutes.", e);
+            }
+        } else if (isPaymongoConfigured()) {
             try {
                 Map<String, Object> paymongoResult = createLivePaymongoCheckoutSession(
                         sessionId, user, loan, dto.getInstallmentId(), amount, method);
@@ -111,7 +157,8 @@ public class PaymentGatewayService {
                 sessionId = (String) paymongoResult.get("paymongoSessionId");
                 provider = "PAYMONGO_API";
             } catch (Exception e) {
-                logger.warn("PayMongo live checkout session failed ({}), falling back to integrated Sandbox Hosted Checkout.", e.getMessage());
+                logger.error("PayMongo checkout session creation failed: {}", e.toString());
+                throw new ExternalServiceException("PayMongo", "The payment gateway is unavailable right now. Please try again in a few minutes.", e);
             }
         }
 
@@ -131,10 +178,30 @@ public class PaymentGatewayService {
         return toResponse(session);
     }
 
-    public CheckoutSessionResponse getSessionDetails(String sessionId) {
+    public boolean isPaymongoConfigured() {
+        return paymongoSecretKey != null && !paymongoSecretKey.isBlank();
+    }
+
+    public boolean isStripeConfigured() {
+        return stripeSecretKey != null && !stripeSecretKey.isBlank();
+    }
+
+    /** True when a real payment gateway (Stripe or PayMongo) handles checkouts, which disables the sandbox. */
+    public boolean isLiveGatewayConfigured() {
+        return isStripeConfigured() || isPaymongoConfigured();
+    }
+
+    public CheckoutSessionResponse getSessionDetails(String sessionId, String borrowerEmail) {
+        return toResponse(findOwnedSession(sessionId, borrowerEmail));
+    }
+
+    private CheckoutSession findOwnedSession(String sessionId, String borrowerEmail) {
         CheckoutSession session = checkoutSessionRepository.findBySessionId(sessionId)
                 .orElseThrow(() -> new IllegalArgumentException("Checkout session not found: " + sessionId));
-        return toResponse(session);
+        if (borrowerEmail == null || !session.getUser().getEmail().equalsIgnoreCase(borrowerEmail)) {
+            throw new SecurityException("This checkout session belongs to another user.");
+        }
+        return session;
     }
 
     /**
@@ -142,9 +209,16 @@ public class PaymentGatewayService {
      * computing a cryptographic HMAC-SHA256 signature, verifying it, and invoking idempotent reconciliation.
      */
     @Transactional
-    public Map<String, Object> completeSandboxCheckout(String sessionId, String paymentMethodOverride, String ipAddress) {
-        CheckoutSession session = checkoutSessionRepository.findBySessionId(sessionId)
-                .orElseThrow(() -> new IllegalArgumentException("Checkout session not found: " + sessionId));
+    public Map<String, Object> completeSandboxCheckout(String sessionId, String borrowerEmail,
+                                                       String paymentMethodOverride, String ipAddress) {
+        if (isLiveGatewayConfigured()) {
+            throw new IllegalStateException("Sandbox checkout is disabled while a live payment gateway is configured. "
+                    + "Payments are confirmed by the gateway's webhook.");
+        }
+        CheckoutSession session = findOwnedSession(sessionId, borrowerEmail);
+        if (!"PAYMONGO_SANDBOX".equals(session.getProvider())) {
+            throw new IllegalStateException("This checkout session can only be completed by the payment gateway.");
+        }
 
         if ("COMPLETED".equalsIgnoreCase(session.getStatus()) && session.getExternalTransactionId() != null) {
             PaymentReceiptResponse existingReceipt = lendingService.processWebhookPayment(
@@ -160,6 +234,11 @@ public class PaymentGatewayService {
                     "receipt", existingReceipt,
                     "webhookVerified", true
             );
+        }
+        if (session.getExpiresAt() != null && session.getExpiresAt().isBefore(LocalDateTime.now())) {
+            session.setStatus("EXPIRED");
+            checkoutSessionRepository.save(session);
+            throw new IllegalStateException("This checkout session has expired. Please start a new payment.");
         }
 
         String method = (paymentMethodOverride != null && !paymentMethodOverride.isBlank())
@@ -205,17 +284,15 @@ public class PaymentGatewayService {
             res.put("hmacSignature", hmacSignature);
             res.put("webhookVerified", true);
             return res;
+        } catch (RuntimeException e) {
+            throw e; // keep its status (403 / 404 / 409)
         } catch (Exception e) {
             throw new RuntimeException("Failed to complete sandbox checkout session: " + e.getMessage(), e);
         }
     }
 
-    public String computeHmacSha256(String payload) throws Exception {
-        Mac mac = Mac.getInstance("HmacSHA256");
-        SecretKeySpec secretKeySpec = new SecretKeySpec(webhookSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
-        mac.init(secretKeySpec);
-        byte[] hash = mac.doFinal(payload.getBytes(StandardCharsets.UTF_8));
-        return HexFormat.of().formatHex(hash);
+    public String computeHmacSha256(String payload) {
+        return signatureService.computeHex(payload);
     }
 
     private Map<String, Object> createLivePaymongoCheckoutSession(
@@ -251,8 +328,8 @@ public class PaymentGatewayService {
         String basicAuth = Base64.getEncoder().encodeToString((paymongoSecretKey.trim() + ":").getBytes(StandardCharsets.UTF_8));
 
         HttpRequest req = HttpRequest.newBuilder()
-                .uri(URI.create("https://api.paymongo.com/v1/checkout_sessions"))
-                .timeout(Duration.ofSeconds(15))
+                .uri(URI.create(paymongoApiBaseUrl + "/v1/checkout_sessions"))
+                .timeout(Duration.ofMillis(readTimeoutMs))
                 .header("accept", "application/json")
                 .header("content-type", "application/json")
                 .header("authorization", "Basic " + basicAuth)
@@ -261,12 +338,64 @@ public class PaymentGatewayService {
 
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IllegalStateException("PayMongo returned HTTP " + resp.statusCode());
+            throw new IllegalStateException("PayMongo returned HTTP " + resp.statusCode() + ": " + resp.body());
         }
         JsonNode root = objectMapper.readTree(resp.body()).path("data");
         return Map.of(
                 "paymongoSessionId", root.path("id").asText(localRef),
                 "checkoutUrl", root.path("attributes").path("checkout_url").asText()
+        );
+    }
+
+    /**
+     * FR-018 (Stripe): creates a hosted Stripe Checkout Session (card payments, PHP).
+     * The loan and installment ids travel in metadata and come back in the checkout.session.completed webhook.
+     */
+    private Map<String, Object> createStripeCheckoutSession(
+            String localRef, User user, LoanDisbursement loan, Long installmentId, BigDecimal amount) throws Exception {
+        long centavos = amount.movePointRight(2).setScale(0, RoundingMode.HALF_EVEN).longValueExact();
+        String loanLabel = loan.getLoanReferenceNo() != null ? loan.getLoanReferenceNo() : "Loan #" + loan.getId();
+
+        Map<String, String> form = new LinkedHashMap<>();
+        form.put("mode", "payment");
+        // Stripe removed payment_method_types for Checkout Sessions (API 2026-09-30); this is its replacement.
+        form.put("allowed_payment_method_types[0]", "card");
+        form.put("line_items[0][quantity]", "1");
+        form.put("line_items[0][price_data][currency]", "php");
+        form.put("line_items[0][price_data][unit_amount]", String.valueOf(centavos));
+        form.put("line_items[0][price_data][product_data][name]", "Utang na Loob " + loanLabel + " Repayment");
+        form.put("success_url", frontendBaseUrl + "/#/dashboard/borrower?payment=success");
+        form.put("cancel_url", frontendBaseUrl + "/#/dashboard/borrower?payment=cancelled");
+        form.put("customer_email", user.getEmail());
+        form.put("client_reference_id", localRef);
+        form.put("metadata[loanId]", String.valueOf(loan.getId()));
+        if (installmentId != null) form.put("metadata[installmentId]", String.valueOf(installmentId));
+        form.put("metadata[localRef]", localRef);
+
+        StringBuilder body = new StringBuilder();
+        for (Map.Entry<String, String> e : form.entrySet()) {
+            if (body.length() > 0) body.append('&');
+            body.append(java.net.URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8))
+                .append('=')
+                .append(java.net.URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8));
+        }
+
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(stripeApiBaseUrl + "/v1/checkout/sessions"))
+                .timeout(Duration.ofMillis(readTimeoutMs))
+                .header("Authorization", "Bearer " + stripeSecretKey.trim())
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                .build();
+
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("Stripe returned HTTP " + resp.statusCode() + ": " + resp.body());
+        }
+        JsonNode root = objectMapper.readTree(resp.body());
+        return Map.of(
+                "stripeSessionId", root.path("id").asText(localRef),
+                "checkoutUrl", root.path("url").asText()
         );
     }
 

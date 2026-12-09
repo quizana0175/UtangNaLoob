@@ -12,10 +12,10 @@ export default function Navbar({ currentPath, onNavigate }) {
 
   const getRoleBadgeColor = () => {
     switch (role) {
-      case 'ADMIN': return 'bg-purple-100 text-purple-800 border-purple-200';
-      case 'UNDERWRITER': return 'bg-blue-100 text-blue-800 border-blue-200';
-      case 'BORROWER': return 'bg-emerald-100 text-emerald-800 border-emerald-200';
-      default: return 'bg-gray-100 text-gray-800 border-gray-200';
+      case 'ADMIN': return 'bg-purple-500/10 text-purple-300 border-purple-400/30';
+      case 'UNDERWRITER': return 'bg-blue-500/10 text-blue-300 border-blue-400/30';
+      case 'BORROWER': return 'bg-emerald-500/10 text-emerald-300 border-emerald-400/30';
+      default: return 'bg-slate-500/10 text-slate-300 border-slate-400/30';
     }
   };
 
@@ -24,14 +24,14 @@ export default function Navbar({ currentPath, onNavigate }) {
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between h-16">
           <div className="flex items-center space-x-3 cursor-pointer" onClick={() => onNavigate(isAuthenticated ? getDashboardRoute() : '/login')}>
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-400 flex items-center justify-center shadow-lg shadow-emerald-500/20 font-bold text-xl text-slate-950">
+            <div className="w-10 h-10 rounded-full border border-emerald-500/60 bg-slate-950 flex items-center justify-center font-serif text-2xl text-emerald-400 leading-none">
               U
             </div>
             <div>
-              <span className="text-xl font-bold tracking-tight bg-gradient-to-r from-white via-slate-100 to-slate-300 bg-clip-text text-transparent">
+              <span className="font-serif text-2xl font-semibold tracking-wide text-slate-50">
                 Utang na Loob
               </span>
-              <span className="hidden sm:inline-block ml-2 text-xs uppercase px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-medium">
+              <span className="hidden sm:inline-block ml-3 text-[10px] uppercase tracking-[0.25em] text-emerald-400/80 font-medium align-middle">
                 Micro-Lending
               </span>
             </div>
@@ -47,7 +47,7 @@ export default function Navbar({ currentPath, onNavigate }) {
                     </div>
                     <div className="text-xs text-slate-400">{user?.email}</div>
                   </div>
-                  <span className={`text-xs px-2.5 py-1 rounded-full font-semibold border ${getRoleBadgeColor()}`}>
+                  <span className={`text-xs px-2.5 py-1 rounded font-semibold border ${getRoleBadgeColor()}`}>
                     {role || 'USER'}
                   </span>
                 </div>

@@ -1,5 +1,9 @@
 package com.utangnaloob.service;
 
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Page;
+import com.utangnaloob.exception.ResourceNotFoundException;
+import com.utangnaloob.repository.RefreshTokenRepository;
 import com.utangnaloob.dto.RoleUpdateRequest;
 import com.utangnaloob.dto.UpdateProfileRequest;
 import com.utangnaloob.dto.UserDto;
@@ -23,6 +27,9 @@ import java.util.stream.Collectors;
 public class UserService {
 
     @Autowired
+    private RefreshTokenRepository refreshTokenRepository;
+
+    @Autowired
     private UserRepository userRepository;
 
     @Autowired
@@ -39,7 +46,7 @@ public class UserService {
 
     public UserProfileResponse getUserProfileByEmail(String email) {
         User user = userRepository.findByEmail(email)
-                .orElseThrow(() -> new RuntimeException("User not found: " + email));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + email));
 
         UserProfileResponse response = new UserProfileResponse();
         response.setId(user.getId());
@@ -91,7 +98,7 @@ public class UserService {
     @Transactional
     public UserProfileResponse updateUserProfile(String email, UpdateProfileRequest request, String ipAddress) {
         User user = userRepository.findByEmail(email)
-                .orElseThrow(() -> new RuntimeException("User not found: " + email));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + email));
 
         if (request.getFirstName() != null && !request.getFirstName().trim().isEmpty()) {
             user.setFirstName(request.getFirstName().trim());
@@ -129,26 +136,33 @@ public class UserService {
     }
 
     public List<UserDto> getAllUsers() {
-        return userRepository.findAll().stream()
-                .map(u -> new UserDto(
-                        u.getId(),
-                        u.getFirstName(),
-                        u.getLastName(),
-                        u.getEmail(),
-                        u.getPhoneNumber(),
-                        u.getEmploymentStatus(),
-                        u.getMonthlyIncome(),
-                        u.getAccountStatus(),
-                        u.getRoles().stream().map(r -> r.getName().name()).collect(Collectors.toList()),
-                        u.getCreatedAt()
-                ))
-                .collect(Collectors.toList());
+        return userRepository.findAll().stream().map(this::toUserDto).collect(Collectors.toList());
+    }
+
+    @Transactional(readOnly = true)
+    public Page<UserDto> getUsersPage(Pageable pageable) {
+        return userRepository.findAll(pageable).map(this::toUserDto);
+    }
+
+    private UserDto toUserDto(User u) {
+        return new UserDto(
+                u.getId(),
+                u.getFirstName(),
+                u.getLastName(),
+                u.getEmail(),
+                u.getPhoneNumber(),
+                u.getEmploymentStatus(),
+                u.getMonthlyIncome(),
+                u.getAccountStatus(),
+                u.getRoles().stream().map(r -> r.getName().name()).collect(Collectors.toList()),
+                u.getCreatedAt()
+        );
     }
 
     @Transactional
     public UserDto updateUserRoles(Long userId, RoleUpdateRequest request, String adminEmail, String ipAddress) {
         User user = userRepository.findById(userId)
-                .orElseThrow(() -> new RuntimeException("User not found with id: " + userId));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + userId));
 
         Set<Role> roles = new HashSet<>();
         for (String roleStr : request.getRoles()) {
@@ -156,10 +170,10 @@ public class UserService {
             try {
                 ERole eRole = ERole.valueOf(formattedRole);
                 Role role = roleRepository.findByName(eRole)
-                        .orElseThrow(() -> new RuntimeException("Role not found: " + formattedRole));
+                        .orElseThrow(() -> new IllegalArgumentException("Invalid role specified: " + formattedRole));
                 roles.add(role);
             } catch (IllegalArgumentException e) {
-                throw new RuntimeException("Invalid role specified: " + roleStr);
+                throw new IllegalArgumentException("Invalid role specified: " + roleStr);
             }
         }
 
@@ -196,12 +210,16 @@ public class UserService {
     @Transactional
     public UserDto toggleUserStatus(Long userId, String adminEmail, String ipAddress) {
         User user = userRepository.findById(userId)
-                .orElseThrow(() -> new RuntimeException("User not found with id: " + userId));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + userId));
 
         String priorStatus = user.getAccountStatus();
         String newStatus = "ACTIVE".equalsIgnoreCase(priorStatus) ? "LOCKED" : "ACTIVE";
         user.setAccountStatus(newStatus);
         User updated = userRepository.save(user);
+        if ("LOCKED".equals(newStatus)) {
+            // End the user's sessions now: no new access tokens from their refresh token.
+            refreshTokenRepository.deleteByUser(user);
+        }
 
         auditLogService.logChange(
                 "USER_STATUS_TOGGLED",

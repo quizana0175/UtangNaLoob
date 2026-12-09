@@ -1,5 +1,12 @@
 package com.utangnaloob.service;
 
+import com.utangnaloob.util.AppTime;
+import com.utangnaloob.exception.ConflictException;
+import com.utangnaloob.dto.PaymentTransactionResponse;
+import com.utangnaloob.dto.LoanResponse;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Page;
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.utangnaloob.dto.LoanRequestDto;
 import com.utangnaloob.dto.LoanSimulationResponse;
 import com.utangnaloob.dto.PaymentReceiptResponse;
@@ -45,7 +52,10 @@ public class LendingService {
     private AuditLogService auditLogService;
 
     @Autowired
-    private BrevoEmailService brevoEmailService;
+    private EmailNotificationService emailNotificationService;
+
+    @Autowired
+    private TwilioSmsService twilioSmsService;
 
     private BigDecimal getDecimalParam(String key, BigDecimal fallback) {
         return systemParameterRepository.findByParamKey(key)
@@ -78,11 +88,14 @@ public class LendingService {
         BigDecimal processingFeeRate = getDecimalParam("PROCESSING_FEE_RATE", new BigDecimal("0.015"));
 
         int termMonths = requestDto.getInstallmentTermMonths() != null ? requestDto.getInstallmentTermMonths() : 3;
-        if (termMonths < 1 || termMonths > 12) {
-            throw new IllegalArgumentException("Installment duration must be between 1 and 12 months.");
-        }
         String frequency = "BI_WEEKLY".equalsIgnoreCase(requestDto.getRepaymentFrequency()) ? "BI_WEEKLY" : "MONTHLY";
         int totalInstallments = "BI_WEEKLY".equals(frequency) ? termMonths * 2 : termMonths;
+        // FR-014: a loan is repaid in 2 to 6 installments (monthly: 2-6 months; bi-weekly: 1-3 months).
+        if (termMonths < 1 || totalInstallments < MIN_INSTALLMENTS || totalInstallments > MAX_INSTALLMENTS) {
+            throw new IllegalArgumentException("BI_WEEKLY".equals(frequency)
+                    ? "Bi-weekly loans run 1 to 3 months (2 to 6 installments)."
+                    : "Monthly loans run 2 to 6 months (2 to 6 installments).");
+        }
 
         BigDecimal totalInterest = requestedAmount.multiply(monthlyRate)
                 .multiply(BigDecimal.valueOf(termMonths))
@@ -104,7 +117,7 @@ public class LendingService {
         BigDecimal remainingPrincipal = requestedAmount;
 
         List<LoanSimulationResponse.SimulatedInstallment> rows = new ArrayList<>();
-        LocalDate startDate = LocalDate.now();
+        LocalDate startDate = AppTime.today();
 
         for (int i = 1; i <= totalInstallments; i++) {
             boolean isLast = (i == totalInstallments);
@@ -140,14 +153,18 @@ public class LendingService {
         return sim;
     }
 
+    static final long DUPLICATE_LOAN_WINDOW_SECONDS = 60;
+    static final int MIN_INSTALLMENTS = 2;
+    static final int MAX_INSTALLMENTS = 6;
+
     @Transactional
     public LoanDisbursement requestLoan(String borrowerEmail, LoanRequestDto requestDto, String ipAddress) {
         User user = userRepository.findByEmail(borrowerEmail)
-                .orElseThrow(() -> new RuntimeException("Borrower not found: " + borrowerEmail));
+                .orElseThrow(() -> new ResourceNotFoundException("Borrower not found: " + borrowerEmail));
 
         // 1. Verify KYC status
         KycProfile kyc = kycProfileRepository.findByUserId(user.getId())
-                .orElseThrow(() -> new RuntimeException("KYC Profile not found. Please submit your verification documents."));
+                .orElseThrow(() -> new ResourceNotFoundException("KYC Profile not found. Please submit your verification documents."));
 
         if (!"VERIFIED".equalsIgnoreCase(kyc.getKycStatus())) {
             throw new IllegalStateException("Your KYC status is " + kyc.getKycStatus() + ". You must be VERIFIED by an underwriter before cash loan disbursements can be processed.");
@@ -159,7 +176,7 @@ public class LendingService {
         }
 
         CreditLine creditLine = creditLineRepository.findByUserId(user.getId())
-                .orElseThrow(() -> new RuntimeException("Credit Line not found for user."));
+                .orElseThrow(() -> new ResourceNotFoundException("Credit Line not found for user."));
 
         if (!"ACTIVE".equalsIgnoreCase(creditLine.getStatus())) {
             throw new IllegalStateException("Your credit line is currently " + creditLine.getStatus() + ". Disbursements are disabled until overdue balances are settled.");
@@ -168,6 +185,14 @@ public class LendingService {
         LoanSimulationResponse sim = simulateLoan(requestDto);
         BigDecimal requestedAmount = sim.getPrincipalAmount();
         BigDecimal availableBalance = creditLine.getAvailableBalance();
+
+        // 3. Duplicate submission guard: the same amount again within a minute, while the first loan is
+        //    still unpaid, is a repeated click or resubmitted form, not a new loan.
+        if (loanDisbursementRepository.existsByUserIdAndPrincipalAmountAndStatusAndDisbursedAtAfter(
+                user.getId(), requestedAmount, "ACTIVE", LocalDateTime.now().minusSeconds(DUPLICATE_LOAN_WINDOW_SECONDS))) {
+            throw new ConflictException("A loan for PHP " + requestedAmount + " was just disbursed to you. "
+                    + "Check My Loans before submitting again.");
+        }
 
         if (requestedAmount.compareTo(availableBalance) > 0) {
             throw new IllegalArgumentException("Requested amount (PHP " + requestedAmount + ") exceeds your available revolving credit balance (PHP " + availableBalance + ").");
@@ -238,7 +263,7 @@ public class LendingService {
                 ipAddress
         );
 
-        brevoEmailService.sendLoanDisbursalEmail(
+        emailNotificationService.sendLoanDisbursalEmail(
                 user.getEmail(),
                 user.getFirstName(),
                 savedLoan.getId(),
@@ -247,27 +272,41 @@ public class LendingService {
                 sim.getRepaymentFrequency(),
                 sim.getTotalInstallments()
         );
+        twilioSmsService.sendLoanDisbursalSms(user, savedLoan.getLoanReferenceNo(), requestedAmount,
+                sim.getTotalRepaymentAmount(), sim.getTotalInstallments(), sim.getRepaymentFrequency());
 
         return savedLoan;
     }
 
     public List<LoanDisbursement> getLoansByUser(String borrowerEmail) {
         User user = userRepository.findByEmail(borrowerEmail)
-                .orElseThrow(() -> new RuntimeException("User not found: " + borrowerEmail));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
         return loanDisbursementRepository.findByUserIdOrderByDisbursedAtDesc(user.getId());
+    }
+
+    @Transactional(readOnly = true)
+    public Page<LoanResponse> getLoansPage(String borrowerEmail, Pageable pageable) {
+        User user = userRepository.findByEmail(borrowerEmail)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
+        return loanDisbursementRepository.findByUserId(user.getId(), pageable).map(LoanResponse::from);
     }
 
     public List<LoanDisbursement> getAllLoans() {
         return loanDisbursementRepository.findAll();
     }
 
+    /**
+     * Records a payment without going through the payment gateway. Not exposed over HTTP:
+     * borrower repayments must go through a checkout session and the signed webhook (FR-018 to FR-022).
+     * Kept for internal use and tests.
+     */
     @Transactional
     public PaymentReceiptResponse processPayment(String borrowerEmail, PaymentRequestDto dto, String ipAddress) {
         User user = userRepository.findByEmail(borrowerEmail)
-                .orElseThrow(() -> new RuntimeException("User not found: " + borrowerEmail));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
 
         LoanDisbursement loan = loanDisbursementRepository.findById(dto.getLoanId())
-                .orElseThrow(() -> new RuntimeException("Loan not found with id: " + dto.getLoanId()));
+                .orElseThrow(() -> new ResourceNotFoundException("Loan not found with id: " + dto.getLoanId()));
 
         if (!loan.getUser().getId().equals(user.getId())) {
             throw new SecurityException("Unauthorized payment attempt for another user's loan.");
@@ -296,9 +335,9 @@ public class LendingService {
         // Idempotency check (FR-022 / NFR-R2)
         if (paymentTransactionRepository.existsByTransactionReference(externalTransactionId)) {
             LoanDisbursement loan = loanDisbursementRepository.findById(loanId)
-                    .orElseThrow(() -> new RuntimeException("Loan not found with id: " + loanId));
+                    .orElseThrow(() -> new ResourceNotFoundException("Loan not found with id: " + loanId));
             CreditLine creditLine = creditLineRepository.findByUserId(loan.getUser().getId())
-                    .orElseThrow(() -> new RuntimeException("Credit Line not found for user."));
+                    .orElseThrow(() -> new ResourceNotFoundException("Credit Line not found for user."));
             return new PaymentReceiptResponse(
                     externalTransactionId,
                     amount,
@@ -313,7 +352,7 @@ public class LendingService {
         }
 
         LoanDisbursement loan = loanDisbursementRepository.findById(loanId)
-                .orElseThrow(() -> new RuntimeException("Loan not found with id: " + loanId));
+                .orElseThrow(() -> new ResourceNotFoundException("Loan not found with id: " + loanId));
         return reconcilePayment(
                 loan.getUser(),
                 loan,
@@ -340,7 +379,7 @@ public class LendingService {
         paymentAmount = paymentAmount.setScale(2, RoundingMode.HALF_EVEN);
 
         CreditLine creditLine = creditLineRepository.findByUserId(user.getId())
-                .orElseThrow(() -> new RuntimeException("Credit Line not found for user."));
+                .orElseThrow(() -> new ResourceNotFoundException("Credit Line not found for user."));
 
         BigDecimal principalCredited = BigDecimal.ZERO;
         BigDecimal interestCredited = BigDecimal.ZERO;
@@ -480,8 +519,8 @@ public class LendingService {
             evaluateDynamicCreditLimitUpgrade(user, creditLine, ipAddress);
         }
 
-        // FR-027: Automated transactional email receipt via Brevo (NFR-R3: non-fatal if mail fails)
-        brevoEmailService.sendPaymentReceiptEmail(
+        // FR-027: Automated email + SMS receipt (NFR-R3: non-fatal if delivery fails)
+        emailNotificationService.sendPaymentReceiptEmail(
                 user.getEmail(),
                 user.getFirstName(),
                 txRef,
@@ -490,6 +529,8 @@ public class LendingService {
                 loan.getOutstandingBalance(),
                 creditLine.getAvailableBalance()
         );
+        twilioSmsService.sendPaymentReceiptSms(user, txRef, paymentAmount,
+                loan.getOutstandingBalance(), creditLine.getAvailableBalance());
 
         return new PaymentReceiptResponse(
                 txRef,
@@ -547,13 +588,21 @@ public class LendingService {
                 ipAddress
         );
 
-        brevoEmailService.sendCreditLimitUpgradeEmail(user.getEmail(), user.getFirstName(), oldLimit, newLimit);
+        emailNotificationService.sendCreditLimitUpgradeEmail(user.getEmail(), user.getFirstName(), oldLimit, newLimit);
+        twilioSmsService.sendCreditLimitUpgradeSms(user, oldLimit, newLimit);
     }
 
     public List<PaymentTransaction> getPaymentHistory(String borrowerEmail) {
         User user = userRepository.findByEmail(borrowerEmail)
-                .orElseThrow(() -> new RuntimeException("User not found: " + borrowerEmail));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
         return paymentTransactionRepository.findByUserIdOrderByPaidAtDesc(user.getId());
+    }
+
+    @Transactional(readOnly = true)
+    public Page<PaymentTransactionResponse> getPaymentHistoryPage(String borrowerEmail, Pageable pageable) {
+        User user = userRepository.findByEmail(borrowerEmail)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
+        return paymentTransactionRepository.findByUserId(user.getId(), pageable).map(PaymentTransactionResponse::from);
     }
 
     public Map<String, Object> getLoanConfig() {

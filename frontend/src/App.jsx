@@ -12,6 +12,7 @@ import UnderwriterDashboard from './pages/UnderwriterDashboard';
 import AdminDashboard from './pages/AdminDashboard';
 import Checkout from './pages/Checkout';
 import Unauthorized from './pages/Unauthorized';
+import NotFound from './pages/NotFound';
 
 function MainRouter() {
   const [currentPath, setCurrentPath] = useState(() => {
@@ -83,15 +84,17 @@ function MainRouter() {
         );
       case '/unauthorized':
         return <Unauthorized onNavigate={navigate} />;
-      default:
-        if (isAuthenticated) {
-          return (
+      case '':
+      case '/':
+        return isAuthenticated
+          ? (
             <ProtectedRoute onNavigate={navigate}>
-              <BorrowerDashboard />
+              <BorrowerDashboard onNavigate={navigate} />
             </ProtectedRoute>
-          );
-        }
-        return <Login onNavigate={navigate} />;
+          )
+          : <Login onNavigate={navigate} />;
+      default:
+        return <NotFound path={basePath} onNavigate={navigate} />;
     }
   };
 

@@ -1,12 +1,13 @@
 package com.utangnaloob.controller;
 
+import com.utangnaloob.util.Paging;
+import org.springframework.data.domain.Sort;
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.utangnaloob.dto.*;
 import com.utangnaloob.entity.LoanDisbursement;
-import com.utangnaloob.entity.NotificationLog;
-import com.utangnaloob.entity.PaymentTransaction;
 import com.utangnaloob.entity.User;
 import com.utangnaloob.repository.UserRepository;
-import com.utangnaloob.service.BrevoEmailService;
+import com.utangnaloob.service.EmailNotificationService;
 import com.utangnaloob.service.DelinquencyService;
 import com.utangnaloob.service.DocumentStorageService;
 import com.utangnaloob.service.KycService;
@@ -26,7 +27,6 @@ import org.springframework.web.multipart.MultipartFile;
 import java.util.List;
 import java.util.Map;
 
-@CrossOrigin(originPatterns = "*", maxAge = 3600)
 @RestController
 @RequestMapping("/api/borrower")
 @PreAuthorize("hasRole('BORROWER') or hasRole('ADMIN')")
@@ -51,7 +51,7 @@ public class BorrowerController {
     private PaymentGatewayService paymentGatewayService;
 
     @Autowired
-    private BrevoEmailService brevoEmailService;
+    private EmailNotificationService emailNotificationService;
 
     @Autowired
     private UserRepository userRepository;
@@ -68,7 +68,7 @@ public class BorrowerController {
             @RequestParam(value = "docCategory", defaultValue = "ID_DOCUMENT") String docCategory,
             Authentication authentication) {
         User user = userRepository.findByEmail(authentication.getName())
-                .orElseThrow(() -> new RuntimeException("User not found"));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
         return ResponseEntity.ok(documentStorageService.uploadKycDocument(file, user.getId(), docCategory));
     }
 
@@ -89,28 +89,22 @@ public class BorrowerController {
     }
 
     @PostMapping("/loans/request")
-    public ResponseEntity<LoanDisbursement> requestLoan(
+    public ResponseEntity<LoanResponse> requestLoan(
             @Valid @RequestBody LoanRequestDto requestDto,
             Authentication authentication,
             HttpServletRequest request) {
         String clientIp = request.getRemoteAddr();
         LoanDisbursement loan = lendingService.requestLoan(authentication.getName(), requestDto, clientIp);
-        return ResponseEntity.ok(loan);
+        return ResponseEntity.ok(LoanResponse.from(loan));
     }
 
     @GetMapping("/loans")
-    public ResponseEntity<List<LoanDisbursement>> getMyLoans(Authentication authentication) {
-        return ResponseEntity.ok(lendingService.getLoansByUser(authentication.getName()));
-    }
-
-    @PostMapping("/loans/pay")
-    public ResponseEntity<PaymentReceiptResponse> payInstallment(
-            @Valid @RequestBody PaymentRequestDto paymentDto,
+    public ResponseEntity<List<LoanResponse>> getMyLoans(
             Authentication authentication,
-            HttpServletRequest request) {
-        String clientIp = request.getRemoteAddr();
-        PaymentReceiptResponse receipt = lendingService.processPayment(authentication.getName(), paymentDto, clientIp);
-        return ResponseEntity.ok(receipt);
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size) {
+        return Paging.ok(lendingService.getLoansPage(authentication.getName(),
+                Paging.of(page, size, Sort.by(Sort.Order.desc("disbursedAt"), Sort.Order.desc("id")))));
     }
 
     @PostMapping("/payments/checkout-session")
@@ -121,8 +115,12 @@ public class BorrowerController {
     }
 
     @GetMapping("/loans/payments")
-    public ResponseEntity<List<PaymentTransaction>> getPaymentHistory(Authentication authentication) {
-        return ResponseEntity.ok(lendingService.getPaymentHistory(authentication.getName()));
+    public ResponseEntity<List<PaymentTransactionResponse>> getPaymentHistory(
+            Authentication authentication,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size) {
+        return Paging.ok(lendingService.getPaymentHistoryPage(authentication.getName(),
+                Paging.of(page, size, Sort.by(Sort.Order.desc("paidAt"), Sort.Order.desc("id")))));
     }
 
     @GetMapping("/config")
@@ -136,9 +134,13 @@ public class BorrowerController {
     }
 
     @GetMapping("/notifications")
-    public ResponseEntity<List<NotificationLog>> getNotifications(Authentication authentication) {
+    public ResponseEntity<List<NotificationResponse>> getNotifications(
+            Authentication authentication,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size) {
         User user = userRepository.findByEmail(authentication.getName())
-                .orElseThrow(() -> new RuntimeException("User not found"));
-        return ResponseEntity.ok(brevoEmailService.getUserNotifications(user.getId()));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found"));
+        return Paging.ok(emailNotificationService.getUserNotificationsPage(user.getId(),
+                Paging.of(page, size, Sort.by(Sort.Order.desc("createdAt"), Sort.Order.desc("id")))));
     }
 }

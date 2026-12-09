@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { authApi } from '../services/api';
 
 export default function ForgotPassword({ onNavigate }) {
@@ -6,6 +6,14 @@ export default function ForgotPassword({ onNavigate }) {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
   const [tokenInfo, setTokenInfo] = useState(null);
+  const [emailSent, setEmailSent] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+
+  useEffect(() => {
+    if (cooldown <= 0) return undefined;
+    const t = setTimeout(() => setCooldown((c) => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [cooldown]);
   const [error, setError] = useState('');
 
   const handleSubmit = async (e) => {
@@ -13,6 +21,7 @@ export default function ForgotPassword({ onNavigate }) {
     setError('');
     setMessage('');
     setTokenInfo(null);
+    setEmailSent(false);
 
     if (!email) {
       setError('Please enter your registered email address.');
@@ -22,8 +31,12 @@ export default function ForgotPassword({ onNavigate }) {
     setLoading(true);
     try {
       const res = await authApi.forgotPassword(email);
-      setMessage(res.message || 'Reset token generated successfully.');
-      if (res.token) {
+      const sent = Boolean(res.emailSent);
+      setEmailSent(sent);
+      setMessage(res.message || (sent ? 'Password reset sent. Check your email or SMS.' : ''));
+      if (sent) setCooldown(60);
+      // Only returned when the backend runs in local development mode without email set up.
+      if (!sent && res.token) {
         setTokenInfo({
           token: res.token,
           expiryMinutes: res.expiryMinutes || 15
@@ -47,7 +60,7 @@ export default function ForgotPassword({ onNavigate }) {
             Reset Your Password
           </h2>
           <p className="mt-2 text-sm text-slate-400">
-            Enter your email to receive an expiring single-use verification token
+            Enter your email and we'll send you a link to reset your password
           </p>
         </div>
 
@@ -63,10 +76,29 @@ export default function ForgotPassword({ onNavigate }) {
           </div>
         )}
 
-        {tokenInfo && (
+        {emailSent && (
+          <div className="p-4 rounded-xl bg-slate-950 border border-emerald-500/40 text-slate-200 space-y-3">
+            <div className="text-xs font-semibold text-emerald-400 uppercase tracking-wider">
+              Check your email or phone
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Open the email from Utang na Loob and click <strong>Reset Password</strong>, or copy the reset code
+              from the email or SMS into the reset form.
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('/reset-password')}
+              className="w-full py-2.5 px-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold rounded-lg text-sm transition"
+            >
+              Open Reset Password Form &rarr;
+            </button>
+          </div>
+        )}
+
+        {!emailSent && tokenInfo && (
           <div className="p-4 rounded-xl bg-slate-950 border border-amber-500/40 text-slate-200 space-y-3">
             <div className="text-xs font-semibold text-amber-400 uppercase tracking-wider">
-              Single-Use Security Token ({tokenInfo.expiryMinutes} Min Expiry)
+              Development mode token ({tokenInfo.expiryMinutes} min expiry)
             </div>
             <div className="p-2.5 bg-slate-900 rounded font-mono text-xs text-amber-200 break-all select-all border border-slate-800">
               {tokenInfo.token}
@@ -98,10 +130,14 @@ export default function ForgotPassword({ onNavigate }) {
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || cooldown > 0}
             className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl transition disabled:opacity-50"
           >
-            {loading ? 'Generating Token...' : 'Send Password Reset Token'}
+            {loading
+              ? 'Sending...'
+              : cooldown > 0
+                ? `Resend link in ${cooldown}s`
+                : emailSent ? 'Resend Reset Link' : 'Send Password Reset Link'}
           </button>
         </form>
 

@@ -14,6 +14,15 @@ public class AmortizationSchedule {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    /**
+     * Optimistic lock: two requests updating the same row at once (for example a duplicate webhook and a
+     * loan request) cannot both win; the loser gets HTTP 409 and nothing is half-applied.
+     */
+    @Version
+    @Column(name = "version", columnDefinition = "bigint default 0")
+    private Long version;
+
+
     @JsonIgnore
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "loan_id", nullable = false)

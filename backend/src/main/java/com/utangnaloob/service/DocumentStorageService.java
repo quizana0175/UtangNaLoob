@@ -1,5 +1,7 @@
 package com.utangnaloob.service;
 
+import com.utangnaloob.exception.ExternalServiceException;
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -57,9 +59,19 @@ public class DocumentStorageService {
     @Autowired
     private ObjectMapper objectMapper;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(15))
-            .build();
+    @Autowired
+    private HttpClient httpClient;
+
+    @Value("${cloudinary.api.base-url:https://api.cloudinary.com}")
+    private String cloudinaryApiBaseUrl;
+
+    /** Per-request (read) timeout for calls to the external API. */
+    @Value("${external.http.read-timeout-ms:10000}")
+    private long readTimeoutMs;
+
+    /** Uploads carry up to 5 MB, so they get longer than ordinary API calls. */
+    @Value("${cloudinary.upload.timeout-ms:30000}")
+    private long uploadTimeoutMs;
 
     public boolean isCloudinaryConfigured() {
         return cloudName != null && !cloudName.isBlank()
@@ -101,10 +113,10 @@ public class DocumentStorageService {
         String folder = "utangnaloob/kyc/user_" + userId;
         String publicId = docCategory.toLowerCase() + "_" + UUID.randomUUID().toString().substring(0, 8);
 
-        String toSign = "folder=" + folder + "&public_id=" + publicId + "&timestamp=" + timestamp + apiSecret.trim();
-        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-        byte[] digest = sha1.digest(toSign.getBytes(StandardCharsets.UTF_8));
-        String signature = HexFormat.of().formatHex(digest);
+        // type=private: the file can only be fetched with a signed, expiring download URL (NFR-S5),
+        // which the backend creates after checking who is asking (see openCloudinaryDocument).
+        String signature = cloudinarySignature("folder=" + folder + "&public_id=" + publicId
+                + "&timestamp=" + timestamp + "&type=private");
 
         String boundary = "----UtangNaLoobBoundary" + UUID.randomUUID().toString().replace("-", "");
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -113,29 +125,37 @@ public class DocumentStorageService {
         writeFormField(baos, boundary, "timestamp", String.valueOf(timestamp));
         writeFormField(baos, boundary, "folder", folder);
         writeFormField(baos, boundary, "public_id", publicId);
+        writeFormField(baos, boundary, "type", "private");
         writeFormField(baos, boundary, "signature", signature);
         writeFileField(baos, boundary, "file", file.getOriginalFilename(),
                 file.getContentType() != null ? file.getContentType() : "application/octet-stream",
                 file.getBytes());
         baos.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
 
-        String uploadUrl = "https://api.cloudinary.com/v1_1/" + cloudName.trim() + "/auto/upload";
+        String uploadUrl = cloudinaryApiBaseUrl + "/v1_1/" + cloudName.trim() + "/auto/upload";
         HttpRequest req = HttpRequest.newBuilder()
                 .uri(URI.create(uploadUrl))
-                .timeout(Duration.ofSeconds(30))
+                .timeout(Duration.ofMillis(uploadTimeoutMs))
                 .header("Content-Type", "multipart/form-data; boundary=" + boundary)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(baos.toByteArray()))
                 .build();
 
         HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
         if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-            throw new IllegalStateException("Cloudinary API returned HTTP " + resp.statusCode() + ": " + resp.body());
+            logger.error("Cloudinary upload failed: HTTP {} {}", resp.statusCode(), abbreviate(resp.body()));
+            throw new IllegalStateException("Cloudinary API returned HTTP " + resp.statusCode());
         }
 
         JsonNode json = objectMapper.readTree(resp.body());
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("url", json.path("secure_url").asText());
-        result.put("publicId", json.path("public_id").asText());
+        String storedPublicId = json.path("public_id").asText();
+        String resourceType = json.path("resource_type").asText("image");
+        String format = json.path("format").asText("");
+        String ref = Base64.getUrlEncoder().withoutPadding().encodeToString(
+                (resourceType + "|" + format + "|" + storedPublicId).getBytes(StandardCharsets.UTF_8));
+        // Not the public secure_url: documents are served only through the authenticated backend endpoint.
+        result.put("url", "/api/kyc/documents/cloudinary/" + ref);
+        result.put("publicId", storedPublicId);
         result.put("storageProvider", "CLOUDINARY");
         result.put("contentType", file.getContentType());
         result.put("fileName", file.getOriginalFilename());
@@ -183,7 +203,7 @@ public class DocumentStorageService {
             Path dir = Paths.get(localUploadDir).toAbsolutePath().normalize();
             Path filePath = dir.resolve(filename).normalize();
             if (!filePath.startsWith(dir) || !Files.exists(filePath)) {
-                throw new IllegalArgumentException("KYC document not found.");
+                throw new ResourceNotFoundException("KYC document not found.");
             }
             return new UrlResource(filePath.toUri());
         } catch (IOException e) {
@@ -207,5 +227,94 @@ public class DocumentStorageService {
         out.write(header.getBytes(StandardCharsets.UTF_8));
         out.write(bytes);
         out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** A private Cloudinary document, fetched for an authorised viewer. */
+    public record CloudDocument(byte[] bytes, String contentType, String fileName) {
+    }
+
+    /**
+     * Opens a document stored privately in Cloudinary. ref is the value in the document's URL:
+     * base64url("resource_type|format|public_id"). Borrowers may only open files in their own user_<id> folder.
+     */
+    public CloudDocument openCloudinaryDocument(String ref, Long requesterUserId, boolean isStaff) {
+        String decoded;
+        try {
+            decoded = new String(Base64.getUrlDecoder().decode(ref), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            throw new ResourceNotFoundException("KYC document not found.");
+        }
+        String[] parts = decoded.split("\\|", 3);
+        if (parts.length != 3 || !parts[0].matches("image|raw|video") || !parts[1].matches("[a-z0-9]{0,10}")
+                || !parts[2].startsWith("utangnaloob/kyc/user_")) {
+            throw new ResourceNotFoundException("KYC document not found.");
+        }
+        String resourceType = parts[0];
+        String format = parts[1];
+        String publicId = parts[2];
+        if (!isStaff && !publicId.startsWith("utangnaloob/kyc/user_" + requesterUserId + "/")) {
+            throw new SecurityException("Unauthorized access to another borrower's KYC document.");
+        }
+        if (!isCloudinaryConfigured()) {
+            throw new ExternalServiceException("Cloudinary",
+                    "Document storage is not available right now. Please try again later.", null);
+        }
+
+        long timestamp = System.currentTimeMillis() / 1000L;
+        long expiresAt = timestamp + 300;
+        String signed = "expires_at=" + expiresAt + (format.isEmpty() ? "" : "&format=" + format)
+                + "&public_id=" + publicId + "&timestamp=" + timestamp + "&type=private";
+        String url = cloudinaryApiBaseUrl + "/v1_1/" + cloudName.trim() + "/" + resourceType + "/download?"
+                + "api_key=" + enc(apiKey.trim())
+                + "&expires_at=" + expiresAt
+                + (format.isEmpty() ? "" : "&format=" + enc(format))
+                + "&public_id=" + enc(publicId)
+                + "&timestamp=" + timestamp
+                + "&type=private"
+                + "&signature=" + cloudinarySignature(signed);
+        try {
+            HttpRequest req = HttpRequest.newBuilder().uri(URI.create(url))
+                    .timeout(Duration.ofMillis(uploadTimeoutMs)).GET().build();
+            HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
+            if (resp.statusCode() == 404) {
+                throw new ResourceNotFoundException("KYC document not found.");
+            }
+            if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+                logger.error("Cloudinary download failed for {}: HTTP {}", publicId, resp.statusCode());
+                throw new ExternalServiceException("Cloudinary",
+                        "The document could not be loaded from storage. Please try again later.", null);
+            }
+            String contentType = "pdf".equals(format) ? "application/pdf"
+                    : "png".equals(format) ? "image/png"
+                    : ("jpg".equals(format) || "jpeg".equals(format)) ? "image/jpeg"
+                    : "application/octet-stream";
+            String fileName = publicId.substring(publicId.lastIndexOf('/') + 1) + (format.isEmpty() ? "" : "." + format);
+            return new CloudDocument(resp.body(), contentType, fileName);
+        } catch (java.io.IOException e) {
+            logger.error("Cloudinary download failed for {}: {}", publicId, e.toString());
+            throw new ExternalServiceException("Cloudinary",
+                    "The document could not be loaded from storage. Please try again later.", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ExternalServiceException("Cloudinary",
+                    "The document could not be loaded from storage. Please try again later.", e);
+        }
+    }
+
+    private String cloudinarySignature(String sortedParams) {
+        try {
+            MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+            return HexFormat.of().formatHex(sha1.digest((sortedParams + apiSecret.trim()).getBytes(StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String enc(String v) {
+        return java.net.URLEncoder.encode(v, StandardCharsets.UTF_8);
+    }
+
+    private static String abbreviate(String body) {
+        return body == null ? "" : body.length() > 300 ? body.substring(0, 300) + "..." : body;
     }
 }

@@ -11,55 +11,84 @@ export default function AdminDashboard() {
   const [actionMsg, setActionMsg] = useState(null);
   const [editingParam, setEditingParam] = useState(null);
   const [paramValueInput, setParamValueInput] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [busyUserId, setBusyUserId] = useState(null);
+  const [savingParam, setSavingParam] = useState(false);
+  const [usersPage, setUsersPage] = useState({ page: 0, totalPages: 1, total: 0 });
+  const [logsPage, setLogsPage] = useState({ page: 0, totalPages: 1, total: 0 });
+  const PAGE_SIZE = 50;
 
-  const loadAllData = async () => {
+  const loadAllData = async (userPageNo = usersPage.page, logPageNo = logsPage.page) => {
+    setLoadError('');
     try {
       const [m, u, p, l] = await Promise.all([
         adminApi.getMetrics(),
-        adminApi.getUsers(),
+        adminApi.getUsers(userPageNo, PAGE_SIZE),
         adminApi.getParameters(),
-        adminApi.getAuditLogs()
+        adminApi.getAuditLogs(logPageNo, PAGE_SIZE)
       ]);
       setMetrics(m);
-      setUsers(u);
+      setUsers(u.items);
+      setUsersPage({ page: u.page, totalPages: Math.max(1, u.totalPages), total: u.total });
       setParameters(p);
-      setAuditLogs(l);
+      setAuditLogs(l.items);
+      setLogsPage({ page: l.page, totalPages: Math.max(1, l.totalPages), total: l.total });
     } catch (err) {
-      console.error('Failed to load admin data:', err);
+      setLoadError(err.message || 'Could not load the admin console. Please try again.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadAllData();
+    loadAllData(0, 0);
   }, []);
 
-  const handleToggleStatus = async (userId) => {
+  const userLabel = (userId) => {
+    const u = users.find((x) => x.id === userId);
+    return u ? `${u.firstName} ${u.lastName} (${u.email})` : `user #${userId}`;
+  };
+
+  const handleToggleStatus = async (userId, currentStatus) => {
+    const locking = currentStatus === 'ACTIVE';
+    const ok = window.confirm(locking
+      ? `Lock ${userLabel(userId)}? They will be signed out and cannot sign in until the account is activated again.`
+      : `Activate ${userLabel(userId)}? They will be able to sign in again.`);
+    if (!ok) return;
     setActionMsg(null);
+    setBusyUserId(userId);
     try {
       await adminApi.toggleUserStatus(userId);
-      setActionMsg({ type: 'success', text: 'User status successfully toggled.' });
+      setActionMsg({ type: 'success', text: locking ? 'Account locked.' : 'Account activated.' });
       await loadAllData();
     } catch (err) {
       setActionMsg({ type: 'error', text: err.message || 'Failed to toggle user status.' });
+    } finally {
+      setBusyUserId(null);
     }
   };
 
   const handleRoleChange = async (userId, newRole) => {
+    if (!window.confirm(`Change the role of ${userLabel(userId)} to ${newRole}? This changes what they can see and do.`)) {
+      return;
+    }
     setActionMsg(null);
+    setBusyUserId(userId);
     try {
       await adminApi.updateUserRoles(userId, [newRole]);
       setActionMsg({ type: 'success', text: `User role updated to ${newRole}.` });
       await loadAllData();
     } catch (err) {
       setActionMsg({ type: 'error', text: err.message || 'Failed to update user role.' });
+    } finally {
+      setBusyUserId(null);
     }
   };
 
   const handleSaveParam = async () => {
-    if (!editingParam) return;
+    if (!editingParam || savingParam) return;
     setActionMsg(null);
+    setSavingParam(true);
     try {
       await adminApi.updateParameter(editingParam.paramKey, paramValueInput);
       setActionMsg({ type: 'success', text: `Parameter '${editingParam.paramKey}' updated to ${paramValueInput}.` });
@@ -67,8 +96,22 @@ export default function AdminDashboard() {
       await loadAllData();
     } catch (err) {
       setActionMsg({ type: 'error', text: err.message || 'Failed to update parameter.' });
+    } finally {
+      setSavingParam(false);
     }
   };
+
+  const Pager = ({ state, onPage }) => (
+    state.totalPages > 1 ? (
+      <div className="flex items-center justify-end gap-2 mt-4 text-xs text-slate-400">
+        <span>Page {state.page + 1} of {state.totalPages} ({state.total} total)</span>
+        <button type="button" disabled={state.page === 0} onClick={() => onPage(state.page - 1)}
+          className="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 disabled:opacity-40">Previous</button>
+        <button type="button" disabled={state.page + 1 >= state.totalPages} onClick={() => onPage(state.page + 1)}
+          className="px-3 py-1 rounded-lg border border-slate-700 bg-slate-800 disabled:opacity-40">Next</button>
+      </div>
+    ) : null
+  );
 
   if (loading) {
     return (
@@ -87,7 +130,7 @@ export default function AdminDashboard() {
             <h1 className="text-2xl sm:text-3xl font-extrabold text-white">
               System Administration &amp; Executive Analytics
             </h1>
-            <span className="text-xs px-2.5 py-1 rounded-full font-semibold border bg-purple-500/10 text-purple-400 border-purple-500/30">
+            <span className="text-xs px-2.5 py-1 rounded font-semibold border bg-purple-500/10 text-purple-400 border-purple-500/30">
               Admin
             </span>
           </div>
@@ -115,6 +158,13 @@ export default function AdminDashboard() {
           ))}
         </div>
       </div>
+
+      {loadError && (
+        <div role="alert" className="p-4 rounded-xl border text-sm bg-rose-500/10 border-rose-500/30 text-rose-300 flex items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button type="button" onClick={() => loadAllData()} className="px-3 py-1 rounded-lg border border-rose-500/40 text-xs">Try again</button>
+        </div>
+      )}
 
       {actionMsg && (
         <div className={`p-4 rounded-xl border text-sm flex items-center space-x-3 ${
@@ -189,7 +239,7 @@ export default function AdminDashboard() {
               <h2 className="text-lg font-bold text-white">Registered User Accounts &amp; Access Control</h2>
               <p className="text-xs text-slate-400">View registered users, assign roles, and toggle account access</p>
             </div>
-            <button onClick={loadAllData} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium border border-slate-700 transition">Refresh</button>
+            <button onClick={() => loadAllData()} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium border border-slate-700 transition">Refresh</button>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm text-slate-300">
@@ -218,7 +268,7 @@ export default function AdminDashboard() {
                         <div className="text-slate-400">{u.employmentStatus || 'N/A'}</div>
                       </td>
                       <td className="py-3.5 px-4">
-                        <span className={`text-xs px-2.5 py-0.5 rounded-full font-semibold border ${
+                        <span className={`text-xs px-2.5 py-0.5 rounded font-semibold border ${
                           roleStr === 'ADMIN' ? 'bg-purple-500/10 text-purple-400 border-purple-500/30'
                             : roleStr === 'UNDERWRITER' ? 'bg-blue-500/10 text-blue-400 border-blue-500/30'
                               : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
@@ -232,8 +282,9 @@ export default function AdminDashboard() {
                       <td className="py-3.5 px-4 text-xs">
                         <select
                           value={roleStr}
+                          disabled={busyUserId === u.id}
                           onChange={(e) => handleRoleChange(u.id, e.target.value)}
-                          className="px-2.5 py-1 bg-slate-950 border border-slate-700 rounded-lg text-slate-200 text-xs"
+                          className="disabled:opacity-50 px-2.5 py-1 bg-slate-950 border border-slate-700 rounded-lg text-slate-200 text-xs"
                         >
                           <option value="BORROWER">Borrower</option>
                           <option value="UNDERWRITER">Underwriter</option>
@@ -242,14 +293,15 @@ export default function AdminDashboard() {
                       </td>
                       <td className="py-3.5 px-4 text-right">
                         <button
-                          onClick={() => handleToggleStatus(u.id)}
-                          className={`px-3 py-1 rounded-lg text-xs font-semibold border transition ${
+                          onClick={() => handleToggleStatus(u.id, u.accountStatus)}
+                          disabled={busyUserId === u.id}
+                          className={`disabled:opacity-50 disabled:cursor-not-allowed px-3 py-1 rounded-lg text-xs font-semibold border transition ${
                             u.accountStatus === 'ACTIVE'
                               ? 'bg-rose-950/40 text-rose-300 border-rose-800/40 hover:bg-rose-900/60'
                               : 'bg-emerald-950/40 text-emerald-300 border-emerald-800/40 hover:bg-emerald-900/60'
                           }`}
                         >
-                          {u.accountStatus === 'ACTIVE' ? 'Lock Account' : 'Activate Account'}
+                          {busyUserId === u.id ? 'Working…' : u.accountStatus === 'ACTIVE' ? 'Lock Account' : 'Activate Account'}
                         </button>
                       </td>
                     </tr>
@@ -258,6 +310,7 @@ export default function AdminDashboard() {
               </tbody>
             </table>
           </div>
+          <Pager state={usersPage} onPage={(n) => loadAllData(n, logsPage.page)} />
         </div>
       )}
 
@@ -269,7 +322,7 @@ export default function AdminDashboard() {
               <h2 className="text-lg font-bold text-white">System-Wide Financial Parameters Configuration</h2>
               <p className="text-xs text-slate-400">Configure interest rates, late penalties, grace periods, and DTI thresholds</p>
             </div>
-            <button onClick={loadAllData} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium border border-slate-700 transition">Refresh</button>
+            <button onClick={() => loadAllData()} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium border border-slate-700 transition">Refresh</button>
           </div>
           <div className="space-y-3">
             {parameters.map((param) => (
@@ -306,7 +359,7 @@ export default function AdminDashboard() {
                   />
                   <div className="flex justify-end space-x-3 pt-2">
                     <button type="button" onClick={() => setEditingParam(null)} className="px-4 py-2 bg-slate-800 text-slate-300 rounded-xl text-xs font-semibold">Cancel</button>
-                    <button type="button" onClick={handleSaveParam} className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-xl text-xs font-bold">Save Parameter</button>
+                    <button type="button" onClick={handleSaveParam} disabled={savingParam} className="px-4 py-2 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold">{savingParam ? 'Saving…' : 'Save Parameter'}</button>
                   </div>
                 </div>
               </div>
@@ -323,7 +376,7 @@ export default function AdminDashboard() {
               <h2 className="text-lg font-bold text-white">Immutable System Audit Trail</h2>
               <p className="text-xs text-slate-400">Tracks credit limit overrides, loan status transitions, and parameter updates with prior &amp; new values</p>
             </div>
-            <button onClick={loadAllData} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium border border-slate-700 transition">Refresh</button>
+            <button onClick={() => loadAllData()} className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-medium border border-slate-700 transition">Refresh</button>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs text-slate-300">
@@ -365,6 +418,7 @@ export default function AdminDashboard() {
               </tbody>
             </table>
           </div>
+          <Pager state={logsPage} onPage={(n) => loadAllData(usersPage.page, n)} />
         </div>
       )}
     </div>

@@ -1,5 +1,9 @@
 package com.utangnaloob.dto;
 
+import jakarta.validation.constraints.Size;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -12,15 +16,21 @@ public class LoanRequestDto {
     private BigDecimal amount;
 
     @NotNull(message = "Installment duration is required")
-    private Integer installmentTermMonths; // 1, 2, 3, 6, 12
+    @Min(value = 1, message = "Installment duration must be at least 1 month")
+    @Max(value = 6, message = "Installment duration can be at most 6 months")
+    private Integer installmentTermMonths; // FR-014: 2 to 6 installments in total (checked in LendingService)
 
     @NotBlank(message = "Repayment frequency is required (BI_WEEKLY or MONTHLY)")
+    @Pattern(regexp = "(?i)BI_WEEKLY|MONTHLY", message = "Repayment frequency must be BI_WEEKLY or MONTHLY")
     private String repaymentFrequency; // BI_WEEKLY, MONTHLY
 
+    @Size(max = 255, message = "Loan purpose must be at most 255 characters")
     private String loanPurpose;
 
+    @Pattern(regexp = "(?i)GCASH|MAYA|BANK_TRANSFER", message = "Disbursement channel must be GCASH, MAYA or BANK_TRANSFER")
     private String disbursementChannel; // GCASH, MAYA, BANK_TRANSFER
 
+    @Size(max = 100, message = "Disbursement account must be at most 100 characters")
     private String disbursementAccount;
 
     public LoanRequestDto() {

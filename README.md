@@ -50,6 +50,20 @@ The Supabase profile uses the direct PostgreSQL connection with SSL. `SUPABASE_D
 
 The REST API will be available at: `http://localhost:8080/api`
 
+### Email setup (required for Forgot Password)
+
+Password reset links are sent by email through Brevo. Without this setup, Forgot Password returns an error instead of sending a link.
+
+1. Create a free account at brevo.com.
+2. Go to **Senders, Domains & Dedicated IPs → Senders**, add the address emails should come from (your Gmail works for testing), and click the verification link Brevo sends to it.
+3. Go to **SMTP & API → API Keys** and generate an API key.
+4. Copy `backend/.env.example` to `backend/.env` and fill in `BREVO_API_KEY` and `BREVO_SENDER_EMAIL`. Set `FRONTEND_RESET_URL` to wherever you open the frontend.
+5. Start the backend. The console should print `Brevo email is ready`. If it prints a line starting with `EMAIL DISABLED`, `EMAIL BROKEN` or `CHECK EMAIL SETUP`, follow what it says.
+
+`backend/.env` is git-ignored, so your key never gets committed. If a reset email still doesn't arrive, check the spam folder, then look at **Transactional → Logs** in Brevo and the `notification_logs` table, which records Brevo's error for every failed email.
+
+For local testing without email only, set `EXPOSE_RESET_TOKEN_FOR_DEV=true` to show the reset token on screen. Keep it `false` anywhere other people can reach the app, because it lets anyone reset any account's password.
+
 ### Frontend (React Application)
 - Open `frontend/standalone.html` directly in any modern web browser for an immediate zero-configuration interactive demonstration.
 - Or run the Vite development server in `frontend/` using `npm run dev`.

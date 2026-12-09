@@ -53,7 +53,7 @@ export default function Checkout({ sessionId, onNavigate }) {
             </span>
             <h1 className="text-xl font-extrabold text-white mt-0.5">Utang na Loob Digital Repayment</h1>
           </div>
-          <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${
+          <span className={`text-xs px-2.5 py-1 rounded font-bold ${
             session?.status === 'COMPLETED' || result
               ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
               : 'bg-amber-500/10 text-amber-400 border border-amber-500/30'

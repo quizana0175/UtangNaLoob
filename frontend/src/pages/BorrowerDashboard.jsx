@@ -179,6 +179,10 @@ export default function BorrowerDashboard({ onNavigate }) {
 
   const handleLoanSubmit = async (e) => {
     e.preventDefault();
+    if (isSubmittingLoan) return;
+    if (!window.confirm(`Request a cash loan of PHP ${Number(loanForm.amount || 0).toLocaleString()} over ${loanForm.installmentTermMonths} month(s)? The amount is disbursed immediately.`)) {
+      return;
+    }
     setIsSubmittingLoan(true);
     setActionMsg(null);
     try {
@@ -289,7 +293,7 @@ export default function BorrowerDashboard({ onNavigate }) {
             <h1 className="text-2xl sm:text-3xl font-extrabold text-white">
               Kumusta, {profile?.firstName || user?.firstName}!
             </h1>
-            <span className={`text-xs px-2.5 py-1 rounded-full font-semibold border ${
+            <span className={`text-xs px-2.5 py-1 rounded font-semibold border ${
               isDelinquent
                 ? 'bg-rose-500/10 text-rose-400 border-rose-500/30'
                 : profile?.creditLineStatus === 'ACTIVE'
@@ -298,7 +302,7 @@ export default function BorrowerDashboard({ onNavigate }) {
             }`}>
               {isDelinquent ? 'DELINQUENT' : (profile?.creditLineStatus || 'PENDING')}
             </span>
-            <span className="text-xs px-2.5 py-1 rounded-full font-semibold bg-slate-950 border border-slate-700 text-slate-300">
+            <span className="text-xs px-2.5 py-1 rounded font-semibold bg-slate-950 border border-slate-700 text-slate-300">
               KYC: {kycStatus}
             </span>
           </div>
@@ -408,7 +412,7 @@ export default function BorrowerDashboard({ onNavigate }) {
                   </div>
                   <span className={`px-2 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
                     n.dispatchStatus === 'SENT' ? 'bg-emerald-500/10 text-emerald-400'
-                      : n.dispatchStatus === 'QUEUED_RETRY' ? 'bg-amber-500/10 text-amber-400'
+                      : n.dispatchStatus?.startsWith('QUEUED') ? 'bg-amber-500/10 text-amber-400'
                         : 'bg-slate-800 text-slate-300'
                   }`}>
                     {n.dispatchStatus}
@@ -588,7 +592,7 @@ export default function BorrowerDashboard({ onNavigate }) {
                       >
                         Print / PDF SOA
                       </button>
-                      <span className={`text-xs px-2.5 py-1 rounded-full font-bold ${
+                      <span className={`text-xs px-2.5 py-1 rounded font-bold ${
                         loan.status === 'PAID'
                           ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30'
                           : loan.status === 'OVERDUE'
@@ -750,11 +754,12 @@ export default function BorrowerDashboard({ onNavigate }) {
                     onChange={(e) => setLoanForm({ ...loanForm, installmentTermMonths: Number(e.target.value) })}
                     className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
                   >
-                    <option value={1}>1 Month (2 bi-weekly)</option>
-                    <option value={2}>2 Months (2–4 installments)</option>
-                    <option value={3}>3 Months (3–6 installments)</option>
-                    <option value={4}>4 Months</option>
-                    <option value={6}>6 Months</option>
+                    {/* FR-014: 2 to 6 installments in total */}
+                    {(loanForm.repaymentFrequency === 'BI_WEEKLY' ? [1, 2, 3] : [2, 3, 4, 5, 6]).map((m) => (
+                      <option key={m} value={m}>
+                        {m} Month{m > 1 ? 's' : ''} ({loanForm.repaymentFrequency === 'BI_WEEKLY' ? m * 2 : m} installments)
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -764,7 +769,12 @@ export default function BorrowerDashboard({ onNavigate }) {
                   </label>
                   <select
                     value={loanForm.repaymentFrequency}
-                    onChange={(e) => setLoanForm({ ...loanForm, repaymentFrequency: e.target.value })}
+                    onChange={(e) => {
+                      const repaymentFrequency = e.target.value;
+                      const term = Number(loanForm.installmentTermMonths);
+                      const installmentTermMonths = repaymentFrequency === 'BI_WEEKLY' ? Math.min(term, 3) : Math.max(term, 2);
+                      setLoanForm({ ...loanForm, repaymentFrequency, installmentTermMonths });
+                    }}
                     className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
                   >
                     <option value="BI_WEEKLY">Bi-Weekly (Every 15 Days)</option>

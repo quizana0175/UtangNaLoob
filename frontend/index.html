@@ -7,23 +7,125 @@
     <title>Utang na Loob | Automated Micro-Lending & Transparent Repayment Tracking Platform</title>
     <!-- Tailwind CSS CDN for instant, zero-build beautiful layout in any browser environment -->
     <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Theme: midnight ink, champagne gold, serif headings. Palettes are remapped here, so every
+         component picks up the theme without changing its class names. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <script>
       tailwind.config = {
         theme: {
+          // Restrained corners: subtle rounding instead of soft pill shapes ('full' stays round).
+          borderRadius: {
+            none: '0', sm: '2px', DEFAULT: '3px', md: '3px', lg: '4px',
+            xl: '5px', '2xl': '6px', '3xl': '8px', full: '9999px'
+          },
           extend: {
+            fontFamily: {
+              sans: ['Inter', 'ui-sans-serif', 'system-ui', 'sans-serif'],
+              serif: ['"Cormorant Garamond"', 'Georgia', 'serif']
+            },
             colors: {
-              brand: {
-                50: '#ecfdf5',
-                100: '#d1fae5',
-                500: '#10b981',
-                600: '#059669',
-                700: '#047857'
-              }
+              // Neutrals: warm ink to ivory
+              slate: {
+                50: '#f8f6f1', 100: '#f1ede4', 200: '#e1dbcf', 300: '#c9c2b4', 400: '#9e978a',
+                500: '#76716a', 600: '#55545a', 700: '#3a3c45', 800: '#262a34', 900: '#171b24', 950: '#0e1118'
+              },
+              gray: {
+                50: '#f8f6f1', 100: '#f1ede4', 200: '#e1dbcf', 300: '#c9c2b4', 400: '#9e978a',
+                500: '#76716a', 600: '#55545a', 700: '#3a3c45', 800: '#262a34', 900: '#171b24', 950: '#0e1118'
+              },
+              // Primary accent: champagne gold
+              emerald: {
+                50: '#fbf7ec', 100: '#f5ecd3', 200: '#ebd9a9', 300: '#dfc283', 400: '#d2ad65', 500: '#c19a50',
+                600: '#a57f3c', 700: '#85652f', 800: '#664d26', 900: '#4b3a1f', 950: '#2a2013'
+              },
+              green: {
+                50: '#fbf7ec', 100: '#f5ecd3', 200: '#ebd9a9', 300: '#dfc283', 400: '#d2ad65', 500: '#c19a50',
+                600: '#a57f3c', 700: '#85652f', 800: '#664d26', 900: '#4b3a1f', 950: '#2a2013'
+              },
+              // Second half of gold gradients: antique bronze
+              teal: {
+                50: '#f8f2e8', 100: '#efe2cc', 200: '#dfc69e', 300: '#cfaa77', 400: '#bf935c', 500: '#a97d48',
+                600: '#8c663a', 700: '#6e5030', 800: '#523c26', 900: '#3b2c1e', 950: '#211810'
+              },
+              cyan: {
+                50: '#f8f2e8', 100: '#efe2cc', 200: '#dfc69e', 300: '#cfaa77', 400: '#bf935c', 500: '#a97d48',
+                600: '#8c663a', 700: '#6e5030', 800: '#523c26', 900: '#3b2c1e', 950: '#211810'
+              },
+              // Errors and warnings: wine and antique ochre
+              rose: {
+                50: '#fbf1f2', 100: '#f5dfe1', 200: '#eabdc2', 300: '#dc979e', 400: '#c9727c', 500: '#ad5260',
+                600: '#8f3e4c', 700: '#73313e', 800: '#582834', 900: '#42212b', 950: '#26121a'
+              },
+              red: {
+                50: '#fbf1f2', 100: '#f5dfe1', 200: '#eabdc2', 300: '#dc979e', 400: '#c9727c', 500: '#ad5260',
+                600: '#8f3e4c', 700: '#73313e', 800: '#582834', 900: '#42212b', 950: '#26121a'
+              },
+              amber: {
+                50: '#fbf6ea', 100: '#f4e8c8', 200: '#e8d192', 300: '#dbb969', 400: '#cda04c', 500: '#b5863a',
+                600: '#946a2f', 700: '#755228', 800: '#5a4024', 900: '#44321f', 950: '#271c11'
+              },
+              // Secondary roles: sapphire (underwriter) and plum (admin)
+              blue: {
+                50: '#f1f4f9', 100: '#dfe6f1', 200: '#bdcbe2', 300: '#97aacd', 400: '#7489b4', 500: '#5a6f9b',
+                600: '#475980', 700: '#3a4868', 800: '#2e3952', 900: '#232c40', 950: '#141a27'
+              },
+              indigo: {
+                50: '#f1f4f9', 100: '#dfe6f1', 200: '#bdcbe2', 300: '#97aacd', 400: '#7489b4', 500: '#5a6f9b',
+                600: '#475980', 700: '#3a4868', 800: '#2e3952', 900: '#232c40', 950: '#141a27'
+              },
+              purple: {
+                50: '#f7f2f7', 100: '#ece0ec', 200: '#d7bed6', 300: '#bf9bbd', 400: '#a57ba3', 500: '#8a6188',
+                600: '#704e6e', 700: '#5a3f59', 800: '#453245', 900: '#332633', 950: '#1d151d'
+              },
+              brand: { 50: '#fbf7ec', 100: '#f5ecd3', 500: '#c19a50', 600: '#a57f3c', 700: '#85652f' }
             }
           }
         }
       }
     </script>
+    <style>
+      body {
+        font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+        font-feature-settings: 'cv11', 'ss01';
+        -webkit-font-smoothing: antialiased;
+        letter-spacing: 0.005em;
+        background-color: #0e1118;
+        background-image:
+          radial-gradient(1200px 600px at 15% -10%, rgba(193, 154, 80, 0.07), transparent 60%),
+          radial-gradient(900px 500px at 110% 10%, rgba(90, 111, 155, 0.06), transparent 60%);
+        background-attachment: fixed;
+      }
+      /* Serif display type for page and section titles */
+      h1, h2, h3 {
+        font-family: 'Cormorant Garamond', Georgia, serif;
+        font-weight: 600 !important;
+        letter-spacing: 0.01em;
+      }
+      h1 { font-size: 2.1rem; line-height: 1.15; }
+      /* Quieter, finer details */
+      .font-black, .font-extrabold { font-weight: 600 !important; }
+      [class*="shadow-emerald"], [class*="shadow-teal"], [class*="shadow-rose"] { --tw-shadow-color: rgba(0, 0, 0, 0.35) !important; }
+      th { letter-spacing: 0.08em; font-weight: 500; }
+      button, a, select, input, textarea { transition: all 160ms ease; }
+      input:focus, select:focus, textarea:focus {
+        outline: none !important;
+        border-color: #c19a50 !important;
+        box-shadow: 0 0 0 3px rgba(193, 154, 80, 0.15) !important;
+      }
+  /* Large money and KPI figures: serif, lining, tabular numerals */
+  .text-2xl:not(h1):not(h2):not(h3), .text-3xl:not(h1):not(h2):not(h3), .text-4xl:not(h1):not(h2):not(h3) {
+    font-family: 'Cormorant Garamond', Georgia, serif;
+    font-variant-numeric: lining-nums tabular-nums;
+    font-weight: 600 !important;
+    letter-spacing: 0.01em;
+  }
+      ::selection { background: #c19a50; color: #0e1118; }
+      ::-webkit-scrollbar { width: 10px; height: 10px; }
+      ::-webkit-scrollbar-track { background: #0e1118; }
+      ::-webkit-scrollbar-thumb { background: #3a3c45; border-radius: 10px; border: 2px solid #0e1118; }
+    </style>
   </head>
   <body class="bg-slate-950 text-slate-100 min-h-screen">
     <div id="root"></div>

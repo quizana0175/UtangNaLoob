@@ -12,8 +12,17 @@ public class CreditLine {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    /**
+     * Optimistic lock: two requests updating the same row at once (for example a duplicate webhook and a
+     * loan request) cannot both win; the loser gets HTTP 409 and nothing is half-applied.
+     */
+    @Version
+    @Column(name = "version", columnDefinition = "bigint default 0")
+    private Long version;
+
+
     @OneToOne(fetch = FetchType.EAGER)
-    @JoinColumn(name = "user_id", referencedColumnName = "id", nullable = false)
+    @JoinColumn(name = "user_id", referencedColumnName = "id", nullable = false, unique = true)
     private User user;
 
     @Column(name = "approved_credit_limit", nullable = false, precision = 12, scale = 2)

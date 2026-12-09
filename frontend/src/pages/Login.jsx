@@ -9,6 +9,12 @@ export default function Login({ onNavigate }) {
   });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  // Shown once after an automatic sign-out (expired or revoked session).
+  const [notice] = useState(() => {
+    const msg = sessionStorage.getItem('authNotice');
+    sessionStorage.removeItem('authNotice');
+    return msg || '';
+  });
 
   const handleChange = (e) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
@@ -62,8 +68,14 @@ export default function Login({ onNavigate }) {
           </p>
         </div>
 
+        {notice && !error && (
+          <div role="status" className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-sm">
+            {notice}
+          </div>
+        )}
+
         {error && (
-          <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm flex items-start space-x-3">
+          <div role="alert" className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-sm flex items-start space-x-3">
             <span className="font-bold text-base leading-none">!</span>
             <div className="flex-1">{error}</div>
           </div>
