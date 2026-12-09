@@ -2862,6 +2862,47 @@
       );
     }
 
+    // Route guard: the backend already refuses the data; this keeps the page itself from showing.
+    function ProtectedRoute({ children, allowedRoles, onNavigate }) {
+      const { isAuthenticated, hasRole, getDashboardRoute } = useAuth();
+
+      if (!isAuthenticated) {
+        return (
+          <div className="min-h-[70vh] flex items-center justify-center px-4">
+            <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center shadow-xl">
+              <div className="w-14 h-14 mx-auto rounded-full bg-amber-500/10 text-amber-400 flex items-center justify-center text-2xl font-bold mb-4">!</div>
+              <h2 className="text-xl font-bold text-white mb-2">Authentication Required</h2>
+              <p className="text-slate-400 text-sm mb-6">Please sign in to view this page.</p>
+              <button onClick={() => onNavigate('/login')}
+                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-semibold transition">
+                Go to Login
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      if (allowedRoles && allowedRoles.length > 0 && !allowedRoles.some(role => hasRole(role))) {
+        return (
+          <div className="min-h-[70vh] flex items-center justify-center px-4">
+            <div className="max-w-md w-full bg-slate-900 border border-rose-900/50 rounded-2xl p-8 text-center shadow-xl">
+              <div className="w-14 h-14 mx-auto rounded-full bg-rose-500/10 text-rose-400 flex items-center justify-center text-2xl font-bold mb-4">X</div>
+              <h2 className="text-xl font-bold text-white mb-2">Access Denied (403)</h2>
+              <p className="text-slate-400 text-sm mb-6">
+                Your account does not have the role needed to view this page ({allowedRoles.map(r => r.replace('ROLE_', '')).join(' or ')}).
+              </p>
+              <button onClick={() => onNavigate(getDashboardRoute())}
+                className="w-full py-2.5 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-semibold transition">
+                Return to My Dashboard
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      return children;
+    }
+
     // Main App
     // Shown for any address the app does not know (e.g. a mistyped link).
     function NotFoundView({ path, onNavigate }) {
@@ -2911,10 +2952,10 @@
           case '/register': return <RegisterView onNavigate={navigate} />;
           case '/forgot-password': return <ForgotPasswordView onNavigate={navigate} />;
           case '/reset-password': return <ResetPasswordView onNavigate={navigate} />;
-          case '/profile': return <ProfileView onNavigate={navigate} />;
-          case '/dashboard/borrower': return <BorrowerDashboardView onNavigate={navigate} />;
-          case '/dashboard/underwriter': return <UnderwriterDashboardView onNavigate={navigate} />;
-          case '/dashboard/admin': return <AdminDashboardView onNavigate={navigate} />;
+          case '/profile': return <ProtectedRoute onNavigate={navigate}><ProfileView onNavigate={navigate} /></ProtectedRoute>;
+          case '/dashboard/borrower': return <ProtectedRoute allowedRoles={['ROLE_BORROWER', 'ROLE_ADMIN']} onNavigate={navigate}><BorrowerDashboardView onNavigate={navigate} /></ProtectedRoute>;
+          case '/dashboard/underwriter': return <ProtectedRoute allowedRoles={['ROLE_UNDERWRITER', 'ROLE_ADMIN']} onNavigate={navigate}><UnderwriterDashboardView onNavigate={navigate} /></ProtectedRoute>;
+          case '/dashboard/admin': return <ProtectedRoute allowedRoles={['ROLE_ADMIN']} onNavigate={navigate}><AdminDashboardView onNavigate={navigate} /></ProtectedRoute>;
           case '':
           case '/': return <LoginView onNavigate={navigate} />;
           default: return <NotFoundView path={basePath} onNavigate={navigate} />;
