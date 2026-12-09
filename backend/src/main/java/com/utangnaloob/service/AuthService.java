@@ -1,5 +1,6 @@
 package com.utangnaloob.service;
 
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.utangnaloob.config.JwtUtils;
 import com.utangnaloob.config.UserDetailsImpl;
 import com.utangnaloob.dto.AuthResponse;
@@ -17,7 +18,11 @@ import com.utangnaloob.repository.PasswordResetTokenRepository;
 import com.utangnaloob.repository.RefreshTokenRepository;
 import com.utangnaloob.repository.RoleRepository;
 import com.utangnaloob.repository.UserRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -70,7 +75,20 @@ public class AuthService {
     private AuditLogService auditLogService;
 
     @Autowired
-    private BrevoEmailService brevoEmailService;
+    private EmailNotificationService emailNotificationService;
+
+    @Autowired
+    private TwilioSmsService twilioSmsService;
+
+    private static final Logger logger = LoggerFactory.getLogger(AuthService.class);
+
+    /**
+     * Local development only. When true and email is not configured, the reset token is returned
+     * in the API response instead of being emailed. Never enable this on a shared or deployed server:
+     * it lets anyone reset any account's password.
+     */
+    @Value("${utangnaloob.app.exposeResetTokenForDev:false}")
+    private boolean exposeResetTokenForDev;
 
     @Transactional
     public ResponseEntity<?> registerUser(RegisterRequest registerRequest, String ipAddress) {
@@ -184,6 +202,10 @@ public class AuthService {
         }
 
         User user = rt.getUser();
+        if ("LOCKED".equalsIgnoreCase(user.getAccountStatus())) {
+            refreshTokenRepository.deleteByUser(user);
+            return ResponseEntity.status(401).body(new MessageResponse("This account is deactivated. Please contact support.", false));
+        }
         String newAccessToken = jwtUtils.generateTokenFromEmail(user.getEmail());
         List<String> roles = user.getRoles().stream()
                 .map(r -> r.getName().name())
@@ -220,11 +242,33 @@ public class AuthService {
     @Transactional
     public ResponseEntity<?> forgotPassword(ForgotPasswordRequest request, String ipAddress) {
         String cleanEmail = request.getEmail().trim().toLowerCase();
-        Optional<User> userOpt = userRepository.findByEmail(cleanEmail);
+        int expiryMinutes = 15;
 
+        boolean emailAvailable = emailNotificationService.isConfigured();
+        boolean smsAvailable = twilioSmsService.isConfigured();
+
+        // Check the delivery setup before looking the user up, so the response never reveals
+        // whether an email address is registered.
+        if (!emailAvailable && !smsAvailable && !exposeResetTokenForDev) {
+            logger.error("Password reset requested but neither email (RESEND_API_KEY or BREVO_API_KEY) nor SMS (TWILIO_*) is configured.");
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(new MessageResponse(
+                    "Password reset is not available right now. Please contact support.", false));
+        }
+
+        // Same answer whether or not the account exists (prevents email enumeration).
+        // It depends only on which channels are configured, never on the account.
+        String channels = emailAvailable && smsAvailable
+                ? "a password reset link to it, and a reset code by SMS to the mobile number on file"
+                : emailAvailable ? "a password reset link to it" : "a reset code by SMS to the mobile number on file";
+        String genericMessage = "If an account exists for " + request.getEmail().trim()
+                + ", we've sent " + channels + ". It expires in " + expiryMinutes + " minutes."
+                + (emailAvailable ? " Check your spam or promotions folder if you don't see the email." : "");
+
+        Optional<User> userOpt = userRepository.findByEmail(cleanEmail);
         if (userOpt.isEmpty()) {
-            return ResponseEntity.badRequest()
-                    .body(new MessageResponse("Error: No account found associated with email '" + request.getEmail() + "'. Please check the address or register.", false));
+            auditLogService.log("PASSWORD_RESET_UNKNOWN_EMAIL", cleanEmail, cleanEmail,
+                    "Password reset requested for an email with no account", ipAddress);
+            return ResponseEntity.ok(new ForgotPasswordResponse(true, genericMessage, null, expiryMinutes, true));
         }
 
         User user = userOpt.get();
@@ -234,44 +278,57 @@ public class AuthService {
 
         // Generate a cryptographically secure, expiring single-use reset token
         String token = UUID.randomUUID().toString();
-        int expiryMinutes = 15;
         PasswordResetToken resetToken = new PasswordResetToken(token, user, expiryMinutes);
         passwordResetTokenRepository.save(resetToken);
 
-        boolean emailSent = brevoEmailService.sendPasswordResetEmail(
-                user.getEmail(),
-                user.getFirstName(),
-                token,
-                expiryMinutes
-        );
-
-        auditLogService.log(
-                emailSent ? "PASSWORD_RESET_EMAIL_SENT" : "PASSWORD_RESET_REQUESTED",
-                user.getEmail(),
-                user.getEmail(),
-                emailSent
-                        ? "Password reset email dispatched via Brevo (valid for " + expiryMinutes + " minutes)"
-                        : "Password reset token generated (Brevo not configured/unavailable; valid for " + expiryMinutes + " minutes)",
-                ipAddress
-        );
-
-        if (emailSent) {
-            return ResponseEntity.ok(new ForgotPasswordResponse(
-                    true,
-                    "A password reset link has been sent to " + user.getEmail() + ". Please check your inbox (and spam folder).",
-                    null,
-                    expiryMinutes,
-                    true
-            ));
+        if (!emailAvailable && !smsAvailable) {
+            // Local development only (utangnaloob.app.exposeResetTokenForDev=true): show the token on screen.
+            auditLogService.log("PASSWORD_RESET_REQUESTED", user.getEmail(), user.getEmail(),
+                    "Email and SMS not configured; reset token returned to client (development mode)", ipAddress);
+            return ResponseEntity.ok(new ForgotPasswordResponse(true,
+                    "Development mode: email and SMS are not configured, so your reset token is shown below.",
+                    token, expiryMinutes, false));
         }
 
-        return ResponseEntity.ok(new ForgotPasswordResponse(
-                true,
-                "A password reset token has been generated. (Configure BREVO_API_KEY and BREVO_SENDER_EMAIL to send via Brevo email; using local fallback token below.)",
-                token,
-                expiryMinutes,
-                false
-        ));
+        boolean hasPhone = user.getPhoneNumber() != null && !user.getPhoneNumber().isBlank();
+        boolean smsAttempted = smsAvailable && hasPhone;
+
+        boolean emailSent = emailAvailable && emailNotificationService.sendPasswordResetEmail(
+                user.getEmail(), user.getFirstName(), token, expiryMinutes);
+        boolean smsSent = smsAttempted && twilioSmsService.sendPasswordResetSms(
+                user, token, emailNotificationService.buildResetLink(token), expiryMinutes);
+
+        if (emailAvailable) {
+            auditLogService.log(emailSent ? "PASSWORD_RESET_EMAIL_SENT" : "PASSWORD_RESET_EMAIL_FAILED",
+                    user.getEmail(), user.getEmail(),
+                    emailSent ? "Password reset email dispatched via " + emailNotificationService.activeProvider()
+                                    + " (valid for " + expiryMinutes + " minutes)"
+                              : "Password reset email failed to send; see notification_logs for the error",
+                    ipAddress);
+        }
+        if (smsAttempted) {
+            auditLogService.log(smsSent ? "PASSWORD_RESET_SMS_SENT" : "PASSWORD_RESET_SMS_FAILED",
+                    user.getEmail(), user.getEmail(),
+                    smsSent ? "Password reset code sent by SMS via Twilio (valid for " + expiryMinutes + " minutes)"
+                            : "Password reset SMS failed to send; see notification_logs for the error",
+                    ipAddress);
+        }
+
+        if (!emailSent && !smsSent) {
+            // Don't leave a usable token behind that the user never received.
+            passwordResetTokenRepository.deleteByUser(user);
+            if (!emailAvailable && !smsAttempted) {
+                // SMS is the only channel and this account has no mobile number. Answer like any other
+                // request so the response doesn't reveal that the account exists.
+                auditLogService.log("PASSWORD_RESET_NO_CHANNEL", user.getEmail(), user.getEmail(),
+                        "Password reset requested, but only SMS is configured and the account has no mobile number", ipAddress);
+                return ResponseEntity.ok(new ForgotPasswordResponse(true, genericMessage, null, expiryMinutes, true));
+            }
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(new MessageResponse(
+                    "We couldn't send the reset link just now. Please try again in a few minutes.", false));
+        }
+
+        return ResponseEntity.ok(new ForgotPasswordResponse(true, genericMessage, null, expiryMinutes, true));
     }
 
     @Transactional
@@ -323,7 +380,7 @@ public class AuthService {
     @Transactional
     public ResponseEntity<?> changePassword(String email, ChangePasswordRequest request, String ipAddress) {
         User user = userRepository.findByEmail(email)
-                .orElseThrow(() -> new RuntimeException("User not found: " + email));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + email));
 
         // 1. Verify current password
         if (!encoder.matches(request.getCurrentPassword(), user.getPassword())) {

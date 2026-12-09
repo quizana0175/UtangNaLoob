@@ -20,7 +20,6 @@ import java.nio.file.Files;
  * Serves locally stored KYC documents exclusively to authenticated Underwriters, Admins,
  * or the document's owning Borrower.
  */
-@CrossOrigin(originPatterns = "*", maxAge = 3600)
 @RestController
 @RequestMapping("/api/kyc/documents")
 public class KycDocumentController {
@@ -30,6 +29,24 @@ public class KycDocumentController {
 
     @Autowired
     private UserRepository userRepository;
+
+    /** Documents stored privately in Cloudinary, streamed through the backend after the same access check. */
+    @GetMapping("/cloudinary/{ref}")
+    @PreAuthorize("isAuthenticated()")
+    public ResponseEntity<byte[]> getCloudinaryDocument(@PathVariable String ref, Authentication authentication) {
+        boolean isStaff = authentication.getAuthorities().stream()
+                .map(GrantedAuthority::getAuthority)
+                .anyMatch(a -> "ROLE_UNDERWRITER".equals(a) || "ROLE_ADMIN".equals(a));
+        User currentUser = userRepository.findByEmail(authentication.getName())
+                .orElseThrow(() -> new SecurityException("Authenticated user not found."));
+        DocumentStorageService.CloudDocument doc =
+                documentStorageService.openCloudinaryDocument(ref, currentUser.getId(), isStaff);
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(doc.contentType()))
+                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + doc.fileName() + "\"")
+                .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                .body(doc.bytes());
+    }
 
     @GetMapping("/{filename:.+}")
     @PreAuthorize("isAuthenticated()")

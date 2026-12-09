@@ -1,5 +1,7 @@
 package com.utangnaloob.service;
 
+import com.utangnaloob.util.AppTime;
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.utangnaloob.entity.AmortizationSchedule;
 import com.utangnaloob.entity.CreditLine;
 import com.utangnaloob.entity.LoanDisbursement;
@@ -43,7 +45,7 @@ public class DelinquencyService {
     private AuditLogService auditLogService;
 
     @Autowired
-    private BrevoEmailService brevoEmailService;
+    private EmailNotificationService emailNotificationService;
 
     @Autowired
     private TwilioSmsService twilioSmsService;
@@ -84,7 +86,7 @@ public class DelinquencyService {
         BigDecimal dailyRate = getDecimalParam("DAILY_LATE_PENALTY_RATE", new BigDecimal("0.005"));
         BigDecimal fixedLateFee = getDecimalParam("FIXED_LATE_FEE", new BigDecimal("150.00"));
         BigDecimal latePenaltyRate = getDecimalParam("LATE_PENALTY_RATE", new BigDecimal("0.05"));
-        LocalDate today = LocalDate.now();
+        LocalDate today = AppTime.today();
 
         List<AmortizationSchedule> candidates = amortizationScheduleRepository
                 .findByStatusInAndDueDateBefore(Arrays.asList("UNPAID", "PENDING", "PARTIALLY_PAID", "OVERDUE"), today);
@@ -173,7 +175,7 @@ public class DelinquencyService {
 
             if (statusChanged) {
                 // FR-029: Urgent overdue email alert
-                brevoEmailService.sendOverdueAlertEmail(
+                emailNotificationService.sendOverdueAlertEmail(
                         borrower.getEmail(),
                         borrower.getFirstName(),
                         loan.getId(),
@@ -191,7 +193,7 @@ public class DelinquencyService {
         }
 
         Map<String, Object> summary = new HashMap<>();
-        summary.put("evaluatedAt", LocalDate.now().toString());
+        summary.put("evaluatedAt", AppTime.today().toString());
         summary.put("gracePeriodDays", graceDays);
         summary.put("dailyPenaltyRate", dailyRate);
         summary.put("fixedLateFee", fixedLateFee);
@@ -201,12 +203,13 @@ public class DelinquencyService {
     }
 
     /**
-     * FR-028: Daily notification routine sending due-date reminder emails 3 days and 1 day prior.
+     * FR-028: Daily notification routine sending due-date reminders (email + SMS) 3 days and 1 day prior.
+     * Returns the number of installments for which at least one reminder was delivered.
      */
     @Scheduled(cron = "0 0 8 * * *", zone = "Asia/Manila")
     @Transactional
     public int dispatchDueDateReminders() {
-        LocalDate today = LocalDate.now();
+        LocalDate today = AppTime.today();
         List<LocalDate> targetDates = Arrays.asList(today.plusDays(1), today.plusDays(3));
         List<AmortizationSchedule> upcoming = amortizationScheduleRepository
                 .findByStatusInAndDueDateIn(Arrays.asList("UNPAID", "PENDING"), targetDates);
@@ -215,7 +218,7 @@ public class DelinquencyService {
         for (AmortizationSchedule inst : upcoming) {
             User borrower = inst.getLoan().getUser();
             long daysRemaining = ChronoUnit.DAYS.between(today, inst.getDueDate());
-            boolean ok = brevoEmailService.sendDueDateReminderEmail(
+            boolean ok = emailNotificationService.sendDueDateReminderEmail(
                     borrower.getEmail(),
                     borrower.getFirstName(),
                     inst.getLoan().getId(),
@@ -224,7 +227,11 @@ public class DelinquencyService {
                     inst.getTotalDue(),
                     daysRemaining
             );
-            if (ok) {
+            String loanRef = inst.getLoan().getLoanReferenceNo() != null
+                    ? inst.getLoan().getLoanReferenceNo() : "Loan #" + inst.getLoan().getId();
+            boolean smsOk = twilioSmsService.sendDueReminderSms(borrower, loanRef, inst.getInstallmentNumber(),
+                    inst.getDueDate(), inst.getTotalDue(), daysRemaining);
+            if (ok || smsOk) {
                 sent++;
             }
         }
@@ -234,7 +241,7 @@ public class DelinquencyService {
     @Transactional(readOnly = true)
     public List<Map<String, Object>> getDelinquentAccounts() {
         List<AmortizationSchedule> overdueList = amortizationScheduleRepository.findByStatusOrderByDueDateAsc("OVERDUE");
-        LocalDate today = LocalDate.now();
+        LocalDate today = AppTime.today();
         List<Map<String, Object>> result = new ArrayList<>();
 
         for (AmortizationSchedule inst : overdueList) {
@@ -266,14 +273,14 @@ public class DelinquencyService {
     @Transactional(readOnly = true)
     public List<Map<String, Object>> getBorrowerBillingAlerts(String borrowerEmail) {
         User user = userRepository.findByEmail(borrowerEmail)
-                .orElseThrow(() -> new RuntimeException("User not found: " + borrowerEmail));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
 
         List<AmortizationSchedule> unpaid = amortizationScheduleRepository
                 .findByLoanUserIdAndStatusInOrderByDueDateAsc(
                         user.getId(),
                         Arrays.asList("UNPAID", "PENDING", "PARTIALLY_PAID", "OVERDUE"));
 
-        LocalDate today = LocalDate.now();
+        LocalDate today = AppTime.today();
         LocalDate reminderCutoff = today.plusDays(7);
         List<Map<String, Object>> alerts = new ArrayList<>();
 

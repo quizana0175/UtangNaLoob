@@ -25,3 +25,7 @@ Thumbs.db
 
 # Local KYC uploads
 **/uploads/
+
+# Local secrets
+.env
+**/.env

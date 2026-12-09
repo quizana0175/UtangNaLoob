@@ -1,5 +1,7 @@
 package com.utangnaloob.service;
 
+import com.utangnaloob.exception.ConflictException;
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.utangnaloob.dto.CreditLimitOverrideDto;
 import com.utangnaloob.dto.KycReviewDto;
 import com.utangnaloob.dto.KycSubmissionDto;
@@ -42,19 +44,22 @@ public class KycService {
     private AuditLogService auditLogService;
 
     @Autowired
-    private BrevoEmailService brevoEmailService;
+    private EmailNotificationService emailNotificationService;
+
+    @Autowired
+    private TwilioSmsService twilioSmsService;
 
     /**
      * SRS Appendix A: L_initial = min(L_max_tier, I_verified * DTI_max * mu_tier)
-     * rounded to the nearest PHP 500.00 (minimum PHP 2,000.00).
+     * rounded to the nearest PHP 500.00. L_max_tier is MAX_INITIAL_CREDIT_LIMIT (Tier 1: PHP 10,000).
      */
     public double computeAlgorithmicLimit(double monthlyIncome, String employmentStatus) {
         double maxInitialLimit = systemParameterRepository.findByParamKey("MAX_INITIAL_CREDIT_LIMIT")
                 .map(p -> {
                     try { return Double.parseDouble(p.getParamValue().trim()); }
-                    catch (Exception e) { return 50000.0; }
+                    catch (Exception e) { return 10000.0; }
                 })
-                .orElse(50000.0);
+                .orElse(10000.0);
 
         double dtiMax = systemParameterRepository.findByParamKey("MAX_DTI_RATIO")
                 .map(p -> {
@@ -75,13 +80,13 @@ public class KycService {
 
         double raw = monthlyIncome * dtiMax * muTier;
         double recommended = Math.min(Math.round(raw / 500.0) * 500.0, maxInitialLimit);
-        return Math.max(recommended, 2000.0);
+        return Math.max(recommended, 0.0);
     }
 
     @Transactional
     public MessageResponse submitKyc(String email, KycSubmissionDto dto, String ipAddress) {
         User user = userRepository.findByEmail(email)
-                .orElseThrow(() -> new RuntimeException("User not found: " + email));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + email));
 
         if (dto.getPhoneNumber() != null && !dto.getPhoneNumber().isBlank()) {
             user.setPhoneNumber(dto.getPhoneNumber().trim());
@@ -198,13 +203,19 @@ public class KycService {
     @Transactional
     public MessageResponse reviewKyc(Long userId, KycReviewDto dto, String underwriterEmail, String ipAddress) {
         User user = userRepository.findById(userId)
-                .orElseThrow(() -> new RuntimeException("User not found with id: " + userId));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + userId));
 
         KycProfile profile = kycProfileRepository.findByUserId(userId)
-                .orElseThrow(() -> new RuntimeException("KYC profile not found for user: " + userId));
+                .orElseThrow(() -> new ResourceNotFoundException("KYC profile not found for user: " + userId));
 
         String decision = dto.getDecision().toUpperCase();
         String priorStatus = profile.getKycStatus();
+
+        if (!"PENDING_REVIEW".equals(priorStatus)) {
+            // A decided submission cannot be decided again; limits are changed with the credit-limit override.
+            throw new ConflictException("This KYC submission is " + priorStatus
+                    + " and cannot be reviewed. Only submissions pending review can be approved or rejected.");
+        }
 
         if ("VERIFIED".equals(decision) || "APPROVED".equals(decision)) {
             profile.setKycStatus("VERIFIED");
@@ -273,7 +284,8 @@ public class KycService {
                 );
             }
 
-            brevoEmailService.sendKycDecisionEmail(user.getEmail(), user.getFirstName(), true, limitToAssign, null);
+            emailNotificationService.sendKycDecisionEmail(user.getEmail(), user.getFirstName(), true, limitToAssign, null);
+            twilioSmsService.sendKycDecisionSms(user, true, limitToAssign);
 
             return new MessageResponse("Applicant KYC approved and revolving credit line of PHP " + limitToAssign + " activated successfully!", true);
 
@@ -301,7 +313,8 @@ public class KycService {
                     ipAddress
             );
 
-            brevoEmailService.sendKycDecisionEmail(user.getEmail(), user.getFirstName(), false, null, profile.getNotesOrRejectionReason());
+            emailNotificationService.sendKycDecisionEmail(user.getEmail(), user.getFirstName(), false, null, profile.getNotesOrRejectionReason());
+            twilioSmsService.sendKycDecisionSms(user, false, null);
 
             return new MessageResponse("Applicant KYC marked as REJECTED.", true);
         } else {
@@ -316,9 +329,9 @@ public class KycService {
     @Transactional
     public MessageResponse overrideCreditLimit(Long userId, CreditLimitOverrideDto dto, String staffEmail, String ipAddress) {
         User user = userRepository.findById(userId)
-                .orElseThrow(() -> new RuntimeException("User not found with id: " + userId));
+                .orElseThrow(() -> new ResourceNotFoundException("User not found with id: " + userId));
         CreditLine creditLine = creditLineRepository.findByUserId(userId)
-                .orElseThrow(() -> new RuntimeException("Credit line not found for user: " + userId));
+                .orElseThrow(() -> new ResourceNotFoundException("Credit line not found for user: " + userId));
 
         BigDecimal newLimit = dto.getNewCreditLimit().setScale(2, RoundingMode.HALF_EVEN);
         if (newLimit.compareTo(creditLine.getDrawnBalance()) < 0) {

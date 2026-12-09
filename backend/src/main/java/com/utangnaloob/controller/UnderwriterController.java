@@ -1,5 +1,7 @@
 package com.utangnaloob.controller;
 
+import com.utangnaloob.util.Paging;
+import org.springframework.data.domain.Sort;
 import com.utangnaloob.dto.AuditLogDto;
 import com.utangnaloob.dto.CreditLimitOverrideDto;
 import com.utangnaloob.dto.KycReviewDto;
@@ -19,7 +21,6 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 import java.util.Map;
 
-@CrossOrigin(originPatterns = "*", maxAge = 3600)
 @RestController
 @RequestMapping("/api/underwriter")
 @PreAuthorize("hasRole('UNDERWRITER') or hasRole('ADMIN')")
@@ -35,8 +36,10 @@ public class UnderwriterController {
     private AuditLogService auditLogService;
 
     @GetMapping("/queue")
-    public ResponseEntity<List<UserProfileResponse>> getPendingKycQueue() {
-        return ResponseEntity.ok(kycService.getPendingKycQueue());
+    public ResponseEntity<List<UserProfileResponse>> getPendingKycQueue(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size) {
+        return Paging.ok(Paging.slice(kycService.getPendingKycQueue(), Paging.of(page, size, Sort.unsorted())));
     }
 
     @PostMapping("/review/{userId}")
@@ -51,13 +54,18 @@ public class UnderwriterController {
     }
 
     @GetMapping("/delinquencies")
-    public ResponseEntity<List<Map<String, Object>>> getDelinquentAccounts() {
-        return ResponseEntity.ok(delinquencyService.getDelinquentAccounts());
+    public ResponseEntity<List<Map<String, Object>>> getDelinquentAccounts(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size) {
+        return Paging.ok(Paging.slice(delinquencyService.getDelinquentAccounts(), Paging.of(page, size, Sort.unsorted())));
     }
 
     @GetMapping("/penalty-logs")
-    public ResponseEntity<List<AuditLogDto>> getPenaltyLogs() {
-        return ResponseEntity.ok(auditLogService.getLogsByAction("PENALTY_APPLIED"));
+    public ResponseEntity<List<AuditLogDto>> getPenaltyLogs(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size) {
+        return Paging.ok(auditLogService.getLogsByActionPage("PENALTY_APPLIED",
+                Paging.of(page, size, Sort.by(Sort.Order.desc("timestamp"), Sort.Order.desc("id")))));
     }
 
     @PostMapping("/delinquencies/run-check")
@@ -66,8 +74,10 @@ public class UnderwriterController {
     }
 
     @GetMapping("/borrowers")
-    public ResponseEntity<List<UserProfileResponse>> getVerifiedBorrowers() {
-        return ResponseEntity.ok(kycService.getVerifiedBorrowers());
+    public ResponseEntity<List<UserProfileResponse>> getVerifiedBorrowers(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size) {
+        return Paging.ok(Paging.slice(kycService.getVerifiedBorrowers(), Paging.of(page, size, Sort.unsorted())));
     }
 
     @PostMapping("/credit-limit/{userId}")

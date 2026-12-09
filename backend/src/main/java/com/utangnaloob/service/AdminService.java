@@ -1,5 +1,7 @@
 package com.utangnaloob.service;
 
+import com.utangnaloob.util.AppTime;
+import com.utangnaloob.exception.ResourceNotFoundException;
 import com.utangnaloob.dto.SystemParameterDto;
 import com.utangnaloob.entity.ERole;
 import com.utangnaloob.entity.SystemParameter;
@@ -72,7 +74,7 @@ public class AdminService {
                 .filter(l -> !"PAID".equalsIgnoreCase(l.getStatus()) && l.getInstallments().stream()
                         .anyMatch(s -> !"PAID".equalsIgnoreCase(s.getStatus())
                                 && s.getDueDate() != null
-                                && s.getDueDate().isBefore(LocalDate.now().minusDays(30))))
+                                && s.getDueDate().isBefore(AppTime.today().minusDays(30))))
                 .count();
         long totalLoansCount = loanDisbursementRepository.count();
 
@@ -127,8 +129,9 @@ public class AdminService {
     @Transactional
     public SystemParameterDto updateParameter(String paramKey, String newValue, String adminEmail, String ipAddress) {
         SystemParameter param = systemParameterRepository.findByParamKey(paramKey)
-                .orElseThrow(() -> new RuntimeException("System parameter not found: " + paramKey));
+                .orElseThrow(() -> new ResourceNotFoundException("System parameter not found: " + paramKey));
 
+        validateParameterValue(paramKey, newValue.trim());
         String oldValue = param.getParamValue();
         param.setParamValue(newValue.trim());
         param.setUpdatedBy(adminEmail);
@@ -154,5 +157,43 @@ public class AdminService {
                 saved.getUpdatedBy(),
                 saved.getUpdatedAt()
         );
+    }
+
+    /**
+     * Business rules for system parameters: rates are fractions between 0 and 1 (0.02 = 2%), money amounts are
+     * between 0 and 10,000,000, and GRACE_PERIOD_DAYS is a whole number of days from 0 to 60.
+     */
+    private void validateParameterValue(String key, String value) {
+        if ("GRACE_PERIOD_DAYS".equals(key)) {
+            try {
+                int days = Integer.parseInt(value);
+                if (days < 0 || days > 60) {
+                    throw new IllegalArgumentException("GRACE_PERIOD_DAYS must be between 0 and 60.");
+                }
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("GRACE_PERIOD_DAYS must be a whole number of days.");
+            }
+            return;
+        }
+        boolean isRate = key.endsWith("_RATE") || key.endsWith("_PERCENT") || key.endsWith("_RATIO");
+        boolean isAmount = key.endsWith("_FEE") || key.endsWith("_AMOUNT") || key.endsWith("_LIMIT");
+        if (!isRate && !isAmount) {
+            return;
+        }
+        BigDecimal number;
+        try {
+            number = new BigDecimal(value);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(key + " must be a number.");
+        }
+        if (number.signum() < 0) {
+            throw new IllegalArgumentException(key + " cannot be negative.");
+        }
+        if (isRate && number.compareTo(BigDecimal.ONE) > 0) {
+            throw new IllegalArgumentException(key + " is a fraction between 0 and 1 (for example 0.02 for 2%).");
+        }
+        if (isAmount && number.compareTo(new BigDecimal("10000000")) > 0) {
+            throw new IllegalArgumentException(key + " cannot exceed 10,000,000.");
+        }
     }
 }

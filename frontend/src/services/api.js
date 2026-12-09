@@ -93,24 +93,48 @@ export async function request(endpoint, options = {}, isRetry = false) {
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-    ...options,
-    headers
-  });
+  let response;
+  try {
+    const { withPage, ...fetchOptions } = options;
+    response = await fetch(`${API_BASE_URL}${endpoint}`, {
+      ...fetchOptions,
+      headers
+    });
+  } catch (networkError) {
+    const error = new Error('Cannot reach the server. Check your connection and try again.');
+    error.status = 0;
+    throw error;
+  }
 
   const data = await response.json().catch(() => null);
 
+  if (response.ok && options.withPage) {
+    // Paged list endpoints return the rows as the body and the totals in headers.
+    const items = Array.isArray(data) ? data : [];
+    return {
+      items,
+      total: Number(response.headers.get('X-Total-Count') ?? items.length),
+      totalPages: Number(response.headers.get('X-Total-Pages') ?? 1),
+      page: Number(response.headers.get('X-Page') ?? 0),
+      size: Number(response.headers.get('X-Page-Size') ?? items.length)
+    };
+  }
+
   if (!response.ok) {
-    if (response.status === 401 && !isRetry && !endpoint.startsWith('/auth/login') && !endpoint.startsWith('/auth/refresh')) {
-      const newToken = await tryRefreshAccessToken();
-      if (newToken) {
-        return request(endpoint, options, true);
+    // A 401 from the sign-in forms (wrong password, bad reset token) is not an expired session.
+    const isAuthForm = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/forgot-password', '/auth/reset-password']
+      .some((p) => endpoint.startsWith(p));
+    if (response.status === 401 && !isAuthForm) {
+      if (!isRetry) {
+        const newToken = await tryRefreshAccessToken();
+        if (newToken) {
+          return request(endpoint, options, true);
+        }
       }
       removeAuth();
-      window.dispatchEvent(new Event('auth:unauthorized'));
-    } else if (response.status === 401) {
-      removeAuth();
-      window.dispatchEvent(new Event('auth:unauthorized'));
+      window.dispatchEvent(new CustomEvent('auth:unauthorized', {
+        detail: { message: data?.message || 'Your session has expired. Please sign in again.' }
+      }));
     }
     const message = data?.message || data?.error || `Request failed with status ${response.status}`;
     const error = new Error(message);
@@ -192,10 +216,6 @@ export const borrowerApi = {
     method: 'POST',
     body: JSON.stringify(paymentData)
   }),
-  payInstallment: (paymentData) => request('/borrower/loans/pay', {
-    method: 'POST',
-    body: JSON.stringify(paymentData)
-  }),
   getPaymentHistory: () => request('/borrower/loans/payments'),
   getConfig: () => request('/borrower/config'),
   getAlerts: () => request('/borrower/alerts'),
@@ -213,18 +233,18 @@ export const checkoutApi = {
 
 // Underwriter Endpoints
 export const underwriterApi = {
-  getQueue: () => request('/underwriter/queue'),
+  getQueue: () => request('/underwriter/queue?size=100'),
   reviewApplicant: (userId, reviewData) => request(`/underwriter/review/${userId}`, {
     method: 'POST',
     body: JSON.stringify(reviewData)
   }),
-  getVerifiedBorrowers: () => request('/underwriter/borrowers'),
+  getVerifiedBorrowers: () => request('/underwriter/borrowers?size=100'),
   overrideCreditLimit: (userId, data) => request(`/underwriter/credit-limit/${userId}`, {
     method: 'POST',
     body: JSON.stringify(data)
   }),
-  getDelinquencies: () => request('/underwriter/delinquencies'),
-  getPenaltyLogs: () => request('/underwriter/penalty-logs'),
+  getDelinquencies: () => request('/underwriter/delinquencies?size=100'),
+  getPenaltyLogs: () => request('/underwriter/penalty-logs?size=100'),
   runDelinquencyCheck: () => request('/underwriter/delinquencies/run-check', {
     method: 'POST'
   }),
@@ -236,7 +256,7 @@ export const underwriterApi = {
 // Admin Endpoints
 export const adminApi = {
   getMetrics: () => request('/admin/metrics'),
-  getUsers: () => request('/admin/users'),
+  getUsers: (page = 0, size = 50) => request(`/admin/users?page=${page}&size=${size}`, { withPage: true }),
   updateUserRoles: (userId, roles) => request(`/admin/users/${userId}/roles`, {
     method: 'PUT',
     body: JSON.stringify({ roles })
@@ -249,5 +269,5 @@ export const adminApi = {
     method: 'PUT',
     body: JSON.stringify({ paramValue })
   }),
-  getAuditLogs: () => request('/admin/audit-logs')
+  getAuditLogs: (page = 0, size = 50) => request(`/admin/audit-logs?page=${page}&size=${size}`, { withPage: true })
 };
