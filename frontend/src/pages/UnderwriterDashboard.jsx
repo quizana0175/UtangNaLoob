@@ -506,14 +506,14 @@ export default function UnderwriterDashboard() {
                 <span className="text-xs font-semibold text-emerald-400 block mb-2">
                   Gov&apos;t ID: {selectedApplicant.idType} ({selectedApplicant.idNumber || 'No number'})
                 </span>
-                <SecureDocumentViewer url={selectedApplicant.idDocumentUrl} label="Government ID" className="w-full h-48" />
+                <SecureDocumentViewer url={selectedApplicant.idDocumentUrl} label="Government ID" className="w-full h-96" />
               </div>
 
               <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
                 <span className="text-xs font-semibold text-blue-400 block mb-2">
                   Proof of Income: {selectedApplicant.proofOfIncomeType}
                 </span>
-                <SecureDocumentViewer url={selectedApplicant.proofOfIncomeUrl} label="Proof of Income" className="w-full h-48" />
+                <SecureDocumentViewer url={selectedApplicant.proofOfIncomeUrl} label="Proof of Income" className="w-full h-96" />
               </div>
             </div>
 

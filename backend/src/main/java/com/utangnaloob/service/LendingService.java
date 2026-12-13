@@ -385,11 +385,13 @@ public class LendingService {
         BigDecimal interestCredited = BigDecimal.ZERO;
         BigDecimal feeCredited = BigDecimal.ZERO;
         BigDecimal penaltyCredited = BigDecimal.ZERO;
+        Integer installmentNumber = null;
 
         if (installmentId != null) {
             AmortizationSchedule installment = amortizationScheduleRepository.findById(installmentId)
                     .orElse(null);
             if (installment != null && installment.getLoan().getId().equals(loan.getId())) {
+                installmentNumber = installment.getInstallmentNumber();
                 BigDecimal alreadyPaid = installment.getAmountPaid() != null ? installment.getAmountPaid() : BigDecimal.ZERO;
                 BigDecimal penalty = installment.getPenaltyFee();
                 BigDecimal fullRequired = installment.getTotalDue().add(penalty);
@@ -520,15 +522,22 @@ public class LendingService {
         }
 
         // FR-027: Automated email + SMS receipt (NFR-R3: non-fatal if delivery fails)
-        emailNotificationService.sendPaymentReceiptEmail(
+        emailNotificationService.sendPaymentReceiptEmail(new EmailNotificationService.PaymentReceipt(
                 user.getEmail(),
                 user.getFirstName(),
                 txRef,
+                loan.getLoanReferenceNo() != null ? loan.getLoanReferenceNo() : "Loan #" + loan.getId(),
+                installmentNumber,
+                tx.getPaidAt() != null ? tx.getPaidAt() : LocalDateTime.now(),
                 paymentAmount,
                 paymentMethod,
+                principalReplenished,
+                interestCredited,
+                feeCredited,
+                penaltyCredited,
                 loan.getOutstandingBalance(),
                 creditLine.getAvailableBalance()
-        );
+        ));
         twilioSmsService.sendPaymentReceiptSms(user, txRef, paymentAmount,
                 loan.getOutstandingBalance(), creditLine.getAvailableBalance());
 

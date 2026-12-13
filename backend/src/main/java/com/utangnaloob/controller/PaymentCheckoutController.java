@@ -25,6 +25,13 @@ public class PaymentCheckoutController {
     @Autowired
     private PaymentGatewayService paymentGatewayService;
 
+    /** Asks the payment gateway about the borrower's open checkouts and applies any that were paid. */
+    @PostMapping("/sync")
+    public ResponseEntity<Map<String, Object>> syncPayments(Authentication authentication, HttpServletRequest request) {
+        java.util.List<String> references = paymentGatewayService.syncStripePayments(authentication.getName(), request.getRemoteAddr());
+        return ResponseEntity.ok(Map.of("applied", references.size(), "references", references));
+    }
+
     @GetMapping("/{sessionId}")
     public ResponseEntity<CheckoutSessionResponse> getCheckoutSession(@PathVariable String sessionId,
                                                                       Authentication authentication) {

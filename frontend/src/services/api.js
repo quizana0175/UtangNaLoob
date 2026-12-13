@@ -54,9 +54,12 @@ export async function fetchAuthorizedDocumentUrl(pathOrUrl) {
   if (!res.ok) {
     throw new Error('Unable to load protected document');
   }
-  const blob = await res.blob();
+  const raw = await res.blob();
+  // The backend adds ";charset=UTF-8" to every response, so compare the base type only.
+  const baseType = (raw.type || '').split(';')[0].trim().toLowerCase();
+  const isPdf = baseType === 'application/pdf' || pathOrUrl.toLowerCase().endsWith('.pdf');
+  const blob = new Blob([raw], { type: isPdf ? 'application/pdf' : baseType });
   const objectUrl = URL.createObjectURL(blob);
-  const isPdf = blob.type === 'application/pdf' || pathOrUrl.toLowerCase().endsWith('.pdf');
   return { url: objectUrl, isPdf, isBlob: true };
 }
 
@@ -228,7 +231,9 @@ export const checkoutApi = {
   completeSandbox: (sessionId, paymentMethod) => request(`/public/checkout/${encodeURIComponent(sessionId)}/complete`, {
     method: 'POST',
     body: JSON.stringify({ paymentMethod })
-  })
+  }),
+  // Asks the gateway whether open checkouts were paid, in case its webhook could not reach us.
+  sync: () => request('/public/checkout/sync', { method: 'POST' })
 };
 
 // Underwriter Endpoints

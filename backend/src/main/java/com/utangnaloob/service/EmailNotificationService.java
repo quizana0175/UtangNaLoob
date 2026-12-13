@@ -522,20 +522,54 @@ public class EmailNotificationService {
     /**
      * FR-027: Automated transactional email receipt immediately following installment repayment.
      */
-    public boolean sendPaymentReceiptEmail(String toEmail, String toName, String txRef, BigDecimal amountPaid,
-                                           String paymentMethod, BigDecimal remainingLoanBalance, BigDecimal availableCredit) {
-        String body = "<h2 style=\"color: #10b981; margin-top: 0;\">Payment Receipt Confirmed</h2>"
-                + "<p>Hi " + escapeHtml(safeName(toName)) + ",</p>"
-                + "<p>Thank you! Your installment repayment has been reconciled and your revolving credit limit has been replenished.</p>"
-                + "<div style=\"background: #020617; padding: 16px; border-radius: 8px; margin: 16px 0; font-size: 14px;\">"
-                + "<div><strong>Reference No:</strong> " + escapeHtml(txRef) + "</div>"
-                + "<div><strong>Amount Paid:</strong> PHP " + amountPaid + "</div>"
-                + "<div><strong>Payment Method:</strong> " + escapeHtml(paymentMethod) + "</div>"
-                + "<div><strong>Remaining Loan Balance:</strong> PHP " + remainingLoanBalance + "</div>"
-                + "<div><strong>Available Credit Limit:</strong> PHP " + availableCredit + "</div>"
-                + "</div>"
-                + "<p style=\"font-size: 12px; color: #64748b;\">Utang na Loob Automated Ledger System</p>";
-        return sendHtmlEmail(toEmail, toName, "Payment Receipt (" + txRef + ") - Utang na Loob", wrapLayout(body), "PAYMENT_RECEIPT");
+    /** Everything a payment receipt shows. Amounts in PHP; installmentNumber is null for a payment not tied to one. */
+    public record PaymentReceipt(String toEmail, String toName, String txRef, String loanRef, Integer installmentNumber,
+                                 java.time.LocalDateTime paidAt, BigDecimal amountPaid, String paymentMethod,
+                                 BigDecimal principal, BigDecimal interest, BigDecimal fee, BigDecimal penalty,
+                                 BigDecimal remainingLoanBalance, BigDecimal availableCredit) {
+    }
+
+    /**
+     * FR-027: itemised payment receipt: what was paid, for which loan and installment, and how it was applied.
+     */
+    public boolean sendPaymentReceiptEmail(PaymentReceipt r) {
+        String paidAt = r.paidAt().format(java.time.format.DateTimeFormatter.ofPattern("MMMM d, yyyy h:mm a"));
+        String appliedTo = escapeHtml(r.loanRef())
+                + (r.installmentNumber() != null ? " &bull; Installment #" + r.installmentNumber() : "");
+        String body = "<h2 style=\"color: #d4a853; margin-top: 0;\">Official Payment Receipt</h2>"
+                + "<p>Hi " + escapeHtml(safeName(r.toName())) + ",</p>"
+                + "<p>We received your payment. Thank you! Here is your receipt.</p>"
+                + "<table style=\"width: 100%; border-collapse: collapse; background: #020617; border-radius: 8px; font-size: 14px; margin: 16px 0;\">"
+                + receiptRow("Reference No.", "<span style=\"font-family: monospace;\">" + escapeHtml(r.txRef()) + "</span>")
+                + receiptRow("Date Paid", escapeHtml(paidAt))
+                + receiptRow("Applied To", appliedTo)
+                + receiptRow("Payment Method", escapeHtml(r.paymentMethod()))
+                + receiptRow("Principal", peso(r.principal()))
+                + receiptRow("Interest", peso(r.interest()))
+                + receiptRow("Processing Fee", peso(r.fee()))
+                + (r.penalty() != null && r.penalty().signum() > 0 ? receiptRow("Penalty", peso(r.penalty())) : "")
+                + "<tr><td style=\"padding: 12px; border-top: 1px solid #334155; font-weight: bold;\">Total Paid</td>"
+                + "<td style=\"padding: 12px; border-top: 1px solid #334155; text-align: right; font-weight: bold; font-size: 16px; color: #d4a853;\">"
+                + peso(r.amountPaid()) + "</td></tr>"
+                + "</table>"
+                + "<table style=\"width: 100%; border-collapse: collapse; font-size: 13px;\">"
+                + receiptRow("Remaining Loan Balance", peso(r.remainingLoanBalance()))
+                + receiptRow("Available Credit Limit", peso(r.availableCredit()))
+                + "</table>"
+                + "<p style=\"font-size: 12px; color: #64748b; margin-top: 16px;\">You can view and print this receipt any time under "
+                + "Repayment History in your Utang na Loob dashboard.</p>";
+        return sendHtmlEmail(r.toEmail(), r.toName(), "Payment Receipt (" + r.txRef() + ") - Utang na Loob",
+                wrapLayout(body), "PAYMENT_RECEIPT");
+    }
+
+    private String receiptRow(String label, String valueHtml) {
+        return "<tr><td style=\"padding: 8px 12px; color: #94a3b8;\">" + label + "</td>"
+                + "<td style=\"padding: 8px 12px; text-align: right;\">" + valueHtml + "</td></tr>";
+    }
+
+    private String peso(BigDecimal amount) {
+        BigDecimal v = amount != null ? amount : BigDecimal.ZERO;
+        return "PHP " + new java.text.DecimalFormat("#,##0.00").format(v);
     }
 
     /**
