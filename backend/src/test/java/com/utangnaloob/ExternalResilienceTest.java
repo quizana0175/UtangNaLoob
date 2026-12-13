@@ -9,6 +9,7 @@ import com.utangnaloob.entity.AmortizationSchedule;
 import com.utangnaloob.entity.LoanDisbursement;
 import com.utangnaloob.entity.NotificationLog;
 import com.utangnaloob.entity.User;
+import com.utangnaloob.repository.AmortizationScheduleRepository;
 import com.utangnaloob.repository.CheckoutSessionRepository;
 import com.utangnaloob.repository.LoanDisbursementRepository;
 import com.utangnaloob.repository.NotificationLogRepository;
@@ -79,6 +80,8 @@ class ExternalResilienceTest {
     private static volatile String resendMode = "ok";
     private static volatile String cloudinaryMode = "ok";
     private static final AtomicInteger stripeCalls = new AtomicInteger();
+    /** Stripe checkout sessions the stub reports as paid: session id -> amount in centavos. */
+    private static final Map<String, Long> stripePaid = new java.util.concurrent.ConcurrentHashMap<>();
     /** Last request the app sent to Resend: Authorization header and JSON body. */
     private static volatile String lastResendAuth;
     private static volatile String lastResendBody;
@@ -90,6 +93,7 @@ class ExternalResilienceTest {
     @Autowired private UserRepository userRepository;
     @Autowired private LoanDisbursementRepository loanRepository;
     @Autowired private CheckoutSessionRepository checkoutSessionRepository;
+    @Autowired private AmortizationScheduleRepository installmentRepository;
     @Autowired private NotificationLogRepository notificationLogRepository;
 
     @DynamicPropertySource
@@ -110,6 +114,16 @@ class ExternalResilienceTest {
             HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.setExecutor(Executors.newCachedThreadPool());
             server.createContext("/v1/checkout/sessions", ex -> {
+                if ("GET".equals(ex.getRequestMethod())) {
+                    // Retrieve a session: paid if the test marked it paid, otherwise still open.
+                    String id = ex.getRequestURI().getPath().substring("/v1/checkout/sessions/".length());
+                    Long paid = stripePaid.get(id);
+                    respond(ex, stripeMode, paid == null
+                            ? "{\"id\":\"" + id + "\",\"status\":\"open\",\"payment_status\":\"unpaid\"}"
+                            : "{\"id\":\"" + id + "\",\"status\":\"complete\",\"payment_status\":\"paid\","
+                              + "\"amount_total\":" + paid + ",\"payment_intent\":\"pi_stub_" + id + "\"}");
+                    return;
+                }
                 int n = stripeCalls.incrementAndGet();
                 respond(ex, stripeMode, "{\"id\":\"cs_test_stub_" + n + "\",\"url\":\"https://checkout.stripe.test/c/pay/cs_test_stub_" + n + "\"}");
             });
@@ -193,6 +207,57 @@ class ExternalResilienceTest {
                 .andReturn();
         long id = objectMapper.readTree(res.getResponse().getContentAsString()).get("id").asLong();
         return loanRepository.findById(id).orElseThrow();
+    }
+
+    @Test
+    @DisplayName("Stripe payment without a webhook: the dashboard's sync asks Stripe and marks the installment PAID once")
+    void stripePaymentConfirmedBySyncWithoutWebhook() throws Exception {
+        String token = login();
+        LoanDisbursement loan = newLoan(token, "1500.00");
+        Long installmentId = loan.getInstallments().get(0).getId();
+        MvcResult created = mockMvc.perform(post("/api/borrower/payments/checkout-session")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON).content(paymentFor(loan, 0)))
+                .andExpect(status().isOk())
+                .andReturn();
+        String sessionId = objectMapper.readTree(created.getResponse().getContentAsString()).get("sessionId").asText();
+
+        // Not paid yet: nothing changes
+        mockMvc.perform(post("/api/public/checkout/sync").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk());
+        assertEquals("UNPAID", installmentRepository.findById(installmentId).orElseThrow().getStatus());
+
+        // The borrower pays on Stripe; no webhook arrives, but the next dashboard load confirms it
+        BigDecimal due = loan.getInstallments().get(0).getTotalDue();
+        stripePaid.put(sessionId, due.movePointRight(2).longValueExact());
+        mockMvc.perform(post("/api/public/checkout/sync").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.applied").value(1))
+                .andExpect(jsonPath("$.references[0]").value("pi_stub_" + sessionId));
+        assertEquals("PAID", installmentRepository.findById(installmentId).orElseThrow().getStatus());
+        assertEquals("COMPLETED", checkoutSessionRepository.findBySessionId(sessionId).orElseThrow().getStatus());
+
+        // The sync names the payment, and an itemised receipt email goes out for it
+        String ref = "pi_stub_" + sessionId;
+        User borrower = userRepository.findByEmail(BORROWER).orElseThrow();
+        Optional<NotificationLog> receipt = Optional.empty();
+        for (int i = 0; i < 50 && receipt.isEmpty(); i++) {
+            Thread.sleep(100);
+            receipt = notificationLogRepository.findByUserIdOrderByCreatedAtDesc(borrower.getId()).stream()
+                    .filter(l -> "EMAIL".equals(l.getChannel()) && "PAYMENT_RECEIPT".equals(l.getNotificationType())
+                            && l.getSubject().contains(ref))
+                    .findFirst();
+        }
+        assertTrue(receipt.isPresent(), "A receipt email must be sent for the confirmed payment");
+        String html = receipt.get().getMessageBody();
+        assertTrue(html.contains("Installment #1"), "The receipt must name the installment");
+        assertTrue(html.contains("Principal") && html.contains("Interest") && html.contains("Total Paid"),
+                "The receipt must itemise the payment");
+
+        // Asking again does not apply the payment twice
+        mockMvc.perform(post("/api/public/checkout/sync").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.applied").value(0));
     }
 
     @Test

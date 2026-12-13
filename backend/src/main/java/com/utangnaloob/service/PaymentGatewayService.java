@@ -399,6 +399,80 @@ public class PaymentGatewayService {
         );
     }
 
+    /**
+     * Confirms the borrower's open Stripe checkouts by asking Stripe directly, so a payment shows up
+     * even when the webhook cannot reach this server (for example while it runs on localhost).
+     * Uses the same PaymentIntent id as the webhook, so whichever arrives second is ignored (FR-022).
+     *
+     * @return the transaction references of the payments newly applied
+     */
+    public List<String> syncStripePayments(String borrowerEmail, String ipAddress) {
+        if (!isStripeConfigured()) {
+            return List.of();
+        }
+        User user = userRepository.findByEmail(borrowerEmail)
+                .orElseThrow(() -> new ResourceNotFoundException("User not found: " + borrowerEmail));
+        // Stripe keeps a Checkout Session payable for 24 hours.
+        List<CheckoutSession> open = checkoutSessionRepository.findByUserIdAndProviderAndStatusAndCreatedAtAfter(
+                user.getId(), "STRIPE_API", "PENDING", LocalDateTime.now().minusHours(24));
+        List<String> applied = new ArrayList<>();
+        for (CheckoutSession session : open) {
+            try {
+                String ref = reconcileStripeSession(session, ipAddress);
+                if (ref != null) {
+                    applied.add(ref);
+                }
+            } catch (Exception e) {
+                // Leave it PENDING: the next dashboard load or the webhook will try again.
+                logger.warn("Could not confirm Stripe checkout {}: {}", session.getSessionId(), e.toString());
+            }
+        }
+        return applied;
+    }
+
+    /** @return the applied payment's transaction reference, or null if Stripe has not been paid */
+    private String reconcileStripeSession(CheckoutSession session, String ipAddress) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder()
+                .uri(URI.create(stripeApiBaseUrl + "/v1/checkout/sessions/"
+                        + java.net.URLEncoder.encode(session.getSessionId(), StandardCharsets.UTF_8)))
+                .timeout(Duration.ofMillis(readTimeoutMs))
+                .header("Authorization", "Bearer " + stripeSecretKey.trim())
+                .GET()
+                .build();
+        HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
+            throw new IllegalStateException("Stripe returned HTTP " + resp.statusCode());
+        }
+        JsonNode s = objectMapper.readTree(resp.body());
+        if ("expired".equals(s.path("status").asText())) {
+            session.setStatus("EXPIRED");
+            checkoutSessionRepository.save(session);
+            return null;
+        }
+        if (!"paid".equals(s.path("payment_status").asText())) {
+            return null;
+        }
+        String externalPaymentId = s.path("payment_intent").asText("");
+        if (externalPaymentId.isBlank()) {
+            externalPaymentId = session.getSessionId();
+        }
+        long centavos = s.path("amount_total").asLong(0);
+        if (centavos <= 0) {
+            throw new IllegalStateException("Paid amount missing from Stripe checkout session.");
+        }
+        PaymentReceiptResponse receipt = lendingService.processWebhookPayment(
+                externalPaymentId, session.getLoanId(), session.getInstallmentId(),
+                BigDecimal.valueOf(centavos, 2), "STRIPE_CARD", ipAddress);
+        session.setStatus("COMPLETED");
+        session.setPaymentMethod("CARD");
+        session.setExternalTransactionId(receipt.getTransactionReference());
+        session.setCompletedAt(LocalDateTime.now());
+        checkoutSessionRepository.save(session);
+        logger.info("Confirmed Stripe payment {} for loan {} installment {} by checking with Stripe",
+                externalPaymentId, session.getLoanId(), session.getInstallmentId());
+        return receipt.getTransactionReference();
+    }
+
     private CheckoutSessionResponse toResponse(CheckoutSession s) {
         CheckoutSessionResponse r = new CheckoutSessionResponse();
         r.setSessionId(s.getSessionId());

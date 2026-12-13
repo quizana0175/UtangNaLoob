@@ -75,7 +75,7 @@ export default function SecureDocumentViewer({ url, label, className = 'w-full h
 
   return (
     <div className={`${className} rounded-xl overflow-hidden bg-slate-900 border border-slate-800 relative group`}>
-      <img src={resolved.url} alt={label || 'KYC Document'} className="w-full h-full object-cover" />
+      <img src={resolved.url} alt={label || 'KYC Document'} className="w-full h-full object-contain" />
       <a
         href={resolved.url}
         target="_blank"

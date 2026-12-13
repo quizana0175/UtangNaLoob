@@ -1,13 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
-import { borrowerApi } from '../services/api';
+import { borrowerApi, checkoutApi } from '../services/api';
 import SecureDocumentViewer from '../components/SecureDocumentViewer';
+import PaymentReceiptModal from '../components/PaymentReceiptModal';
 
 export default function BorrowerDashboard({ onNavigate }) {
   const { user } = useAuth();
   const [profile, setProfile] = useState(null);
   const [loans, setLoans] = useState([]);
   const [payments, setPayments] = useState([]);
+  const [receiptFor, setReceiptFor] = useState(null);
   const [alerts, setAlerts] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [loanConfig, setLoanConfig] = useState({
@@ -66,6 +68,7 @@ export default function BorrowerDashboard({ onNavigate }) {
 
   const loadData = async () => {
     try {
+      const synced = await checkoutApi.sync().catch(() => null);
       const [prof, userLoans, userPayments, userAlerts, cfg, userNotifs] = await Promise.all([
         borrowerApi.getDashboard(),
         borrowerApi.getMyLoans().catch(() => []),
@@ -77,6 +80,10 @@ export default function BorrowerDashboard({ onNavigate }) {
       setProfile(prof);
       setLoans(Array.isArray(userLoans) ? userLoans : []);
       setPayments(Array.isArray(userPayments) ? userPayments : []);
+      // A payment confirmed just now (e.g. back from Stripe): show its receipt.
+      const newRefs = synced?.references || [];
+      const justPaid = newRefs.length && Array.isArray(userPayments) ? userPayments.find((x) => newRefs.includes(x.transactionReference)) : null;
+      if (justPaid) setReceiptFor(justPaid);
       setAlerts(Array.isArray(userAlerts) ? userAlerts : []);
       setNotifications(Array.isArray(userNotifs) ? userNotifs : []);
       if (cfg) setLoanConfig(cfg);
@@ -689,6 +696,7 @@ export default function BorrowerDashboard({ onNavigate }) {
                   <th className="py-2.5 px-3">Channel</th>
                   <th className="py-2.5 px-3">Gross Paid</th>
                   <th className="py-2.5 px-3">Principal Credited to Limit</th>
+                  <th className="py-2.5 px-3 text-right">Receipt</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800">
@@ -703,6 +711,9 @@ export default function BorrowerDashboard({ onNavigate }) {
                       <td className="py-2.5 px-3 font-semibold">{p.paymentMethod}</td>
                       <td className="py-2.5 px-3 font-bold text-white">₱{Number(p.amount).toLocaleString()}</td>
                       <td className="py-2.5 px-3 text-emerald-400 font-medium">+₱{Number(credited).toLocaleString()} Restored</td>
+                      <td className="py-2.5 px-3 text-right">
+                        <button type="button" onClick={() => setReceiptFor(p)} className="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded text-[11px] font-semibold border border-slate-700">View</button>
+                      </td>
                     </tr>
                   );
                 })}
@@ -711,6 +722,9 @@ export default function BorrowerDashboard({ onNavigate }) {
           </div>
         </div>
       )}
+
+      <PaymentReceiptModal payment={receiptFor} onClose={() => setReceiptFor(null)}
+        borrowerName={`${profile?.firstName || user?.firstName || ''} ${profile?.lastName || user?.lastName || ''}`.trim()} />
 
       {/* Interactive Loan Simulator & Disbursement Request Modal (FR-014 / FR-015 / FR-017) */}
       {showLoanModal && (
